@@ -1,0 +1,56 @@
+spec:
+  inputs:
+    TEST_SUITE:
+      default: "rtos"
+      type: string
+    TEST_TAG:
+      default: "mpp"
+      type: string
+    BOARD_INSTANCE_TH:
+      default: "01"
+      type: string
+      options:
+        - "01"
+        - "02"
+        - "03"
+        - "04"
+      description: "Board instance identifier used to select the target hardware for testing."
+    RTSMART_PARALLEL_BUILD:
+      default: true
+      type: boolean
+    REPO_MANIFEST_URL:
+      default: "git@g.a-bug.org:canmv/k230/manifest.git"
+      type: string
+
+---
+
+variables:
+  FEISHU_WEBHOOK_URL: ""
+
+default:
+  image: ai.b-bug.org:5000/k230_sdk:latest
+  tags:
+    - canmv_k230
+  timeout: 3 hours
+
+trigger_test:
+  variables:
+    FEISHU_WEBHOOK_URL: $FEISHU_WEBHOOK_URL
+    UPSTREAM_CI_PROJECT_NAME: $CI_PROJECT_NAME
+    UPSTREAM_CI_COMMIT_BRANCH: $CI_COMMIT_BRANCH
+    UPSTREAM_CI_COMMIT_REF_NAME: $CI_COMMIT_REF_NAME
+    UPSTREAM_CI_COMMIT_SHA: $CI_COMMIT_SHA
+    REPO_MANIFEST_URL: $[[ inputs.REPO_MANIFEST_URL ]]
+    REPO_MANIFEST_XML: mpp_source.xml
+    RTSMART_PARALLEL_BUILD: $[[ inputs.RTSMART_PARALLEL_BUILD ]]
+  trigger:
+    project: canmv/k230/k230_automation
+    branch: dev
+    strategy: depend
+    inputs:
+      TEST_TAG: $[[ inputs.TEST_TAG ]]
+      TEST_SUITE: $[[ inputs.TEST_SUITE ]]
+      BOARD_INSTANCE_TH: $[[ inputs.BOARD_INSTANCE_TH ]]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: manual
