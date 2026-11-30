@@ -103,7 +103,12 @@ typedef uintptr_t mem_ptr_t;
 
 void sys_arch_assert(const char* file, int line);
 #define LWIP_PLATFORM_DIAG(x)	do {rt_kprintf x;} while(0)
-#define LWIP_PLATFORM_ASSERT(x) do {rt_kprintf(x); sys_arch_assert(__FILE__, __LINE__);}while(0)
+#ifdef __FILE_NAME__
+#define LWIP_ASSERT_FILE __FILE_NAME__
+#else
+#define LWIP_ASSERT_FILE __FILE__
+#endif
+#define LWIP_PLATFORM_ASSERT(x) do {rt_kprintf(x); sys_arch_assert(LWIP_ASSERT_FILE, __LINE__);}while(0)
 
 #include "string.h"
 
