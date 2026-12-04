@@ -52,6 +52,7 @@ struct dfs_filesystem
     const struct dfs_filesystem_ops *ops; /* Operations for file system type */
 
     void *data;             /* Specific file system data */
+    rt_bool_t mounting;     /* Table slot reserved, mount callback not finished */
 };
 
 /* file system partition table */

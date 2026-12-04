@@ -293,8 +293,9 @@ rt_err_t spinor_read(struct spinor_flash *flash, rt_uint32_t offset, void *buffe
     error = begin_io(flash);
     if (error) return error;
     for (rt_size_t done = 0; done != length && !error;) {
+        rt_size_t limit = flash->data_lines == 1 ? SPINOR_SINGLE_LINE_READ_LIMIT : SPINOR_READ_LIMIT;
         rt_size_t count = length - done;
-        if (count > SPINOR_READ_LIMIT) count = SPINOR_READ_LIMIT;
+        if (count > limit) count = limit;
         error = read_fragment(flash, offset + done, (rt_uint8_t *)buffer + done, count);
         done += count;
     }
@@ -338,6 +339,7 @@ rt_err_t spinor_write(struct spinor_flash *flash, rt_uint32_t offset, const void
     for (rt_size_t done = 0; done != length && !error;) {
         rt_uint32_t address = offset + done;
         rt_size_t count = SPINOR_PAGE_SIZE - address % SPINOR_PAGE_SIZE;
+        if (count > SPINOR_WRITE_LIMIT) count = SPINOR_WRITE_LIMIT;
         if (count > length - done) count = length - done;
         struct spinor_transfer op = {
             .opcode = flash->program_opcode, .address = address,

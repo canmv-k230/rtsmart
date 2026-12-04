@@ -21,6 +21,13 @@ static const struct spinor_config nor_config = {
     .max_lines = BSP_SPI_NOR_MAX_LINES,
 };
 
+static struct spinor_flash *g_board_spinor = RT_NULL;
+
+struct spinor_flash *board_spinor_get_flash(void)
+{
+    return g_board_spinor;
+}
+
 static int board_spinor_init(void)
 {
     struct spinor_flash *flash;
@@ -34,9 +41,12 @@ static int board_spinor_init(void)
         return -RT_EIO;
     ret = spinor_add_partitions(flash, nor_parts, sizeof(nor_parts) / sizeof(nor_parts[0]),
                                 NOR_FS_BLOCK_SIZE);
-    if (ret != RT_EOK)
+    if (ret != RT_EOK) {
         spinor_detach(flash);
-    return ret;
+        return ret;
+    }
+    g_board_spinor = flash;
+    return RT_EOK;
 }
 INIT_COMPONENT_EXPORT(board_spinor_init);
 #endif

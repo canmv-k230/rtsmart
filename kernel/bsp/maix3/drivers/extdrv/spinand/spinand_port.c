@@ -73,6 +73,7 @@ int aic_spinand_transfer_message(struct aic_spinand *flash,
                                 uint8_t *sendbuff, uint8_t *recvbuff, uint32_t datacount)
 {
     int result;
+    rt_uint32_t xferred;
     struct rt_qspi_message qspi_messages = { 0 };
     struct rt_qspi_device *device = (struct rt_qspi_device *)flash->user_data;
 
@@ -106,8 +107,17 @@ int aic_spinand_transfer_message(struct aic_spinand *flash,
         }
     }
 
-    /* transmit each SPI message */
-    if (device->parent.bus->ops->xfer(&device->parent, &qspi_messages.parent) < 0) {
+    /*
+     * xfer() returns the bytes moved and 0 on failure (it is unsigned, so the
+     * old "< 0" test never fired and a failed read passed its stale buffer on
+     * as data). A command-only message (WRITE ENABLE, PROGRAM EXECUTE, BLOCK
+     * ERASE, ...) moves no data, so 0 is also its success value: drv_spi sets
+     * errno as the last thing xfer() does, RT_EOK on success. A lost WRITE
+     * ENABLE would otherwise make the chip ignore the program or erase with
+     * no fail bit set.
+     */
+    xferred = device->parent.bus->ops->xfer(&device->parent, &qspi_messages.parent);
+    if (datacount ? (xferred != datacount) : (rt_get_errno() != RT_EOK)) {
         LOG_E("Xfer SPI bus failed\n");
         result = -SPINAND_ERR;
         rt_set_errno(-SPINAND_ERR);

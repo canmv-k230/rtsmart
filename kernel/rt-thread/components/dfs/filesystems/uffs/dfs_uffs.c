@@ -33,7 +33,10 @@
 
 struct _nand_dev
 {
+    /* Owner of the slot, set once a mount succeeded; NULL = free */
     struct rt_mtd_nand_device *dev;
+    /* UFFS is mounted on it (false after mkfs failed to remount) */
+    rt_bool_t mounted;
     struct uffs_StorageAttrSt storage;
     uffs_Device uffs_dev;
     uffs_MountTable mount_table;
@@ -42,6 +45,55 @@ struct _nand_dev
 };
 /* make sure the following struct var had been initilased to 0! */
 static struct _nand_dev nand_part[UFFS_DEVICE_MAX] = {0};
+/* Serializes nand_part[] (mount, unmount, mkfs, statfs). dfs_mount() makes
+ * the filesystem reachable before mount() returns: statfs waits here. */
+static struct rt_mutex nand_part_lock;
+/* Devices a uffs mount was tried on: mkfs takes them even after the mount
+ * failed. Others may not be NAND (NOR MTD devices share the class). */
+static struct rt_mtd_nand_device *nand_seen[UFFS_DEVICE_MAX * 2];
+
+/* Caller holds nand_part_lock. Slot index of @mtd, or -1. */
+static rt_base_t _find_part(struct rt_mtd_nand_device *mtd)
+{
+    rt_base_t index;
+
+    for (index = 0; index < UFFS_DEVICE_MAX; index++)
+    {
+        if (mtd != RT_NULL && nand_part[index].dev == mtd)
+            return index;
+    }
+    return -1;
+}
+
+/* Caller holds nand_part_lock */
+static void _note_seen(struct rt_mtd_nand_device *mtd)
+{
+    rt_base_t i;
+
+    for (i = 0; i < (rt_base_t)(sizeof(nand_seen) / sizeof(nand_seen[0])); i++)
+    {
+        if (nand_seen[i] == mtd)
+            return;
+        if (nand_seen[i] == RT_NULL)
+        {
+            nand_seen[i] = mtd;
+            return;
+        }
+    }
+}
+
+/* Caller holds nand_part_lock */
+static rt_bool_t _was_seen(struct rt_mtd_nand_device *mtd)
+{
+    rt_base_t i;
+
+    for (i = 0; i < (rt_base_t)(sizeof(nand_seen) / sizeof(nand_seen[0])); i++)
+    {
+        if (mtd != RT_NULL && nand_seen[i] == mtd)
+            return RT_TRUE;
+    }
+    return RT_FALSE;
+}
 
 static int uffs_result_to_dfs(int result)
 {
@@ -109,14 +161,13 @@ static URET _device_release(uffs_Device *dev)
 }
 
 static int init_uffs_fs(
-    struct _nand_dev *nand_part)
+    struct _nand_dev *nand_part,
+    struct rt_mtd_nand_device *nand)
 {
     uffs_MountTable *mtb;
-    struct rt_mtd_nand_device *nand;
     struct uffs_StorageAttrSt *flash_storage;
 
     mtb = &nand_part->mount_table;
-    nand = nand_part->dev;
     flash_storage = &nand_part->storage;
 
     /* setup nand storage attributes */
@@ -146,11 +197,22 @@ static int dfs_uffs_mount(
     const void *data)
 {
     rt_base_t index;
+    int result = 0;
     uffs_MountTable *mount_part;
     struct rt_mtd_nand_device *dev;
 
     RT_ASSERT(rt_strlen(fs->path) < (UFFS_MOUNT_PATH_MAX - 1));
     dev = RT_MTD_NAND_DEVICE(fs->dev_id);
+
+    rt_mutex_take(&nand_part_lock, RT_WAITING_FOREVER);
+    _note_seen(dev);
+
+    /* two UFFS instances on one device would corrupt it */
+    if (_find_part(dev) >= 0)
+    {
+        result = -EBUSY;
+        goto out;
+    }
 
     /*1. find a empty entry in partition table */
     for (index = 0; index < UFFS_DEVICE_MAX ; index ++)
@@ -159,10 +221,13 @@ static int dfs_uffs_mount(
             break;
     }
     if (index == UFFS_DEVICE_MAX)
-        return -ENOENT;
+    {
+        result = -ENOENT;
+        goto out;
+    }
 
-    /*2. fill partition structure */
-    nand_part[index].dev = dev;
+    /*2. fill partition structure; .dev is set only once the mount succeeded
+     * (statfs reads the uffs device through it) */
 
     /* make a right mount path for uffs, end with '/' */
     rt_snprintf(nand_part[index].mount_path, UFFS_MOUNT_PATH_MAX, "%s/", fs->path);
@@ -177,57 +242,90 @@ static int dfs_uffs_mount(
     mount_part->start_block = dev->block_start;
     mount_part->end_block = dev->block_end;
     /*3. mount uffs */
-    if (init_uffs_fs(&nand_part[index]) < 0)
+    if (init_uffs_fs(&nand_part[index], dev) < 0)
     {
-        return uffs_result_to_dfs(uffs_get_error());
+        result = uffs_result_to_dfs(uffs_get_error());
+        /* init_uffs_fs() registered it; the slot stays free */
+        uffs_UnRegisterMountTable(mount_part);
+        goto out;
     }
-    return 0;
+    nand_part[index].mounted = RT_TRUE;
+    nand_part[index].dev = dev;
+
+out:
+    rt_mutex_release(&nand_part_lock);
+    return result;
 }
 
 static int dfs_uffs_unmount(struct dfs_filesystem *fs)
 {
     rt_base_t index;
-    int result;
+    int result = RT_EOK;
+    struct _nand_dev *part;
 
+    rt_mutex_take(&nand_part_lock, RT_WAITING_FOREVER);
     /* find the device index and then unmount it */
-    for (index = 0; index < UFFS_DEVICE_MAX; index++)
+    index = _find_part(RT_MTD_NAND_DEVICE(fs->dev_id));
+    if (index < 0)
     {
-        if (nand_part[index].dev == RT_MTD_NAND_DEVICE(fs->dev_id))
-        {
-            nand_part[index].dev = RT_NULL;
-            result = uffs_UnMount(nand_part[index].mount_path);
-            if (result != U_SUCC)
-                break;
-
-            result = uffs_UnRegisterMountTable(& nand_part[index].mount_table);
-            return (result == U_SUCC) ? RT_EOK : -1;
-        }
+        result = -ENOENT;
+        goto out;
     }
-    return -ENOENT;
+    part = &nand_part[index];
+
+    if (part->mounted)
+    {
+        /* Fails while files are open: the slot and the mount stay */
+        if (uffs_UnMount(part->mount_path) != U_SUCC)
+        {
+            result = -EBUSY;
+            goto out;
+        }
+        part->mounted = RT_FALSE;
+    }
+    uffs_UnRegisterMountTable(&part->mount_table);
+    part->dev = RT_NULL;
+
+out:
+    rt_mutex_release(&nand_part_lock);
+    return result;
 }
 
 static int dfs_uffs_mkfs(rt_device_t dev_id, const char *fs_name)
 {
     rt_base_t index;
     rt_uint32_t block;
-    struct rt_mtd_nand_device *mtd;
+    int result = RT_EOK;
+    struct rt_mtd_nand_device *mtd = RT_MTD_NAND_DEVICE(dev_id);
+    struct _nand_dev *part = RT_NULL;
+
+    /* Held throughout: a mount or statfs of the device waits for the erase */
+    rt_mutex_take(&nand_part_lock, RT_WAITING_FOREVER);
 
     /*1. find the device index */
-    for (index = 0; index < UFFS_DEVICE_MAX; index++)
+    index = _find_part(mtd);
+    if (index >= 0)
     {
-        if (nand_part[index].dev == (struct rt_mtd_nand_device *)dev_id)
-            break;
-    }
+        part = &nand_part[index];
 
-    if (index == UFFS_DEVICE_MAX)
+        /*2. then unmount the partition, unless files are open on it */
+        if (part->mounted)
+        {
+            if (uffs_UnMount(part->mount_path) != U_SUCC)
+            {
+                result = -EBUSY;
+                goto out;
+            }
+            part->mounted = RT_FALSE;
+        }
+    }
+    else if (!_was_seen(mtd))
     {
-        /* can't find device driver */
-        return -ENOENT;
+        /* never handed to a uffs mount: can't tell it is a NAND device */
+        result = -ENOENT;
+        goto out;
     }
-
-    /*2. then unmount the partition */
-    uffs_UnMount(nand_part[index].mount_path);
-    mtd = nand_part[index].dev;
+    /* else not mounted (e.g. its mount failed): erase only */
 
     /*3. erase all blocks on the partition */
     block = mtd->block_start;
@@ -243,34 +341,56 @@ static int dfs_uffs_mkfs(rt_device_t dev_id, const char *fs_name)
 #endif
     }
 
-    /*4. remount it */
-    if (init_uffs_fs(&nand_part[index]) < 0)
+    /*4. remount it, if it was mounted */
+    if (part != RT_NULL)
     {
-        return uffs_result_to_dfs(uffs_get_error());
+        if (init_uffs_fs(part, mtd) < 0)
+        {
+            /* The DFS mount stays: unmount still finds the slot */
+            result = uffs_result_to_dfs(uffs_get_error());
+            goto out;
+        }
+        part->mounted = RT_TRUE;
     }
-    return RT_EOK;
+
+out:
+    rt_mutex_release(&nand_part_lock);
+    return result;
 }
 
 static int dfs_uffs_statfs(struct dfs_filesystem *fs,
                            struct statfs *buf)
 {
     rt_base_t index;
+    rt_size_t reserved;
+    int free_bytes;
     struct rt_mtd_nand_device *mtd = RT_MTD_NAND_DEVICE(fs->dev_id);
 
-    RT_ASSERT(mtd != RT_NULL);
+    /* Waits for a mount in progress (msh `df` during boot); unmount can't
+     * release the device underneath */
+    rt_mutex_take(&nand_part_lock, RT_WAITING_FOREVER);
 
-    /* find the device index */
-    for (index = 0; index < UFFS_DEVICE_MAX; index++)
+    /* find the device index; fs->dev_id is NULL once dfs cleared the entry */
+    index = _find_part(mtd);
+    if (index < 0 || !nand_part[index].mounted)
     {
-        if (nand_part[index].dev == (void *)mtd)
-            break;
-    }
-    if (index == UFFS_DEVICE_MAX)
+        rt_mutex_release(&nand_part_lock);
         return -ENOENT;
+    }
+
+    /* the counters change under the uffs fd layer's lock */
+    uffs_GlobalFsLockLock();
+    free_bytes = uffs_GetDeviceFree(&nand_part[index].uffs_dev);
+    reserved = nand_part[index].uffs_dev.cfg.reserved_free_blocks;
+    uffs_GlobalFsLockUnlock();
+    rt_mutex_release(&nand_part_lock);
 
     buf->f_bsize = mtd->page_size * mtd->pages_per_block;
     buf->f_blocks = (mtd->block_end - mtd->block_start + 1);
-    buf->f_bfree = uffs_GetDeviceFree(&nand_part[index].uffs_dev) / buf->f_bsize ;
+    buf->f_bfree = free_bytes / buf->f_bsize ;
+    /* Writes stop allocating blocks once fewer than reserved_free_blocks
+     * erased blocks are left (do_WriteObject()): not available to files */
+    buf->f_bfree = (buf->f_bfree > reserved) ? buf->f_bfree - reserved : 0;
 
     return 0;
 }
@@ -288,6 +408,11 @@ static int dfs_uffs_open(struct dfs_fd *file)
                 && !(file->flags & O_DIRECTORY))
         {
             return -ENOENT;
+        }
+        if (file->fnode->type != FT_DIRECTORY
+                && (file->flags & O_DIRECTORY))
+        {
+            return -ENOTDIR;
         }
         file->pos = 0;
         return 0;
@@ -366,7 +491,6 @@ static int dfs_uffs_open(struct dfs_fd *file)
 
 static int dfs_uffs_close(struct dfs_fd *file)
 {
-    int oflag;
     int fd;
 
     RT_ASSERT(file->fnode->ref_count > 0);
@@ -375,8 +499,7 @@ static int dfs_uffs_close(struct dfs_fd *file)
         return 0;
     }
 
-    oflag = file->flags;
-    if (oflag & O_DIRECTORY)
+    if (file->fnode->type == FT_DIRECTORY)
     {
         /* operations about dir */
         if (uffs_closedir((uffs_DIR *)(file->fnode->data)) < 0)
@@ -403,6 +526,9 @@ static int dfs_uffs_read(struct dfs_fd *file, void *buf, size_t len)
     int fd;
     int char_read;
 
+    if (file->fnode->type == FT_DIRECTORY)
+        return -EISDIR;
+
     fd = (int)(rt_ubase_t)file->fnode->data;
     char_read = uffs_read(fd, buf, len);
     if (char_read < 0)
@@ -420,6 +546,9 @@ static int dfs_uffs_write(struct dfs_fd *file,
     int fd;
     int char_write;
 
+    if (file->fnode->type == FT_DIRECTORY)
+        return -EISDIR;
+
     fd = (int)(rt_ubase_t)file->fnode->data;
 
     char_write = uffs_write(fd, buf, len);
@@ -435,6 +564,9 @@ static int dfs_uffs_flush(struct dfs_fd *file)
 {
     int fd;
     int result;
+
+    if (file->fnode->type == FT_DIRECTORY)
+        return 0;
 
     fd = (int)(rt_ubase_t)file->fnode->data;
 
@@ -659,6 +791,8 @@ static const struct dfs_filesystem_ops dfs_uffs_ops =
 
 int dfs_uffs_init(void)
 {
+    rt_mutex_init(&nand_part_lock, "uffspart", RT_IPC_FLAG_PRIO);
+
     /* register uffs file system */
     dfs_register(&dfs_uffs_ops);
 

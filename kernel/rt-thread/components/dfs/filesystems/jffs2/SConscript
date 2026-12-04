@@ -47,4 +47,16 @@ CPPPATH = [cwd, cwd + '/include', cwd + '/src', cwd + '/cyg', cwd + '/kernel', c
 
 group = DefineGroup('Filesystem', src, depend = ['RT_USING_DFS', 'RT_USING_DFS_JFFS2'], CPPPATH = CPPPATH)
 
+if not GetDepend(['RT_USING_DFS_JFFS2']) and GetDepend(['RT_USING_DFS_CROMFS']):
+    zsrc = Split('''
+    cyg/compress/src/adler32.c
+    cyg/compress/src/inffast.c
+    cyg/compress/src/inflate.c
+    cyg/compress/src/inftrees.c
+    cyg/compress/src/uncompr.c
+    cyg/compress/src/zutil.c
+    ''')
+    zcpp = [cwd + '/cyg/compress']
+    group = group + DefineGroup('Filesystem', zsrc, depend = ['RT_USING_DFS', 'RT_USING_DFS_CROMFS'], CPPPATH = zcpp)
+
 Return('group')

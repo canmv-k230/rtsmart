@@ -159,6 +159,11 @@ static int _find_fs(struct cyg_mtab_entry ** mte, rt_device_t dev_id)
     {
         if (device_partition[index].dev == RT_MTD_NOR_DEVICE(dev_id))
         {
+            /* Callers hold jffs2_lock, which a mount holds from setting .dev
+             * until .mte is set. A free slot also matches here: dfs_mount()
+             * clears the entry (dev_id NULL) of a failed mount. */
+            if (device_partition[index].mte == RT_NULL)
+                return -1;
             *mte = device_partition[index].mte;
             return 0;
         }
@@ -214,15 +219,18 @@ static int dfs_jffs2_statfs(struct dfs_filesystem* fs,
     struct jffs2_fs_info info;
     int result;
 
+    /* Waits for a mount in progress (msh `df` during boot) and keeps
+     * unmount from freeing mte underneath */
+    rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
     result = _find_fs(&mte, fs->dev_id);
-    if (result)
+    if (result || mte->data == 0)
     {
+        rt_mutex_release(&jffs2_lock);
         return -ENOENT;
     }
 
-    RT_ASSERT(mte->data != 0);
-
     jffs2_get_info_from_sb((void *)mte->data, &info);
+    rt_mutex_release(&jffs2_lock);
     buf->f_bsize = info.sector_size;
     buf->f_blocks = info.nr_blocks;
     buf->f_bfree = info.free_size / info.sector_size;
@@ -274,9 +282,13 @@ static int dfs_jffs2_open(struct dfs_fd* file)
         name++;
     }
 
+    /* Held from the lookup to the last use of mte: unmount frees mte under
+     * this lock, and a mount in progress holds it until mte is set */
+    rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
     result = _find_fs(&mte, fs->dev_id);
     if (result)
     {
+        rt_mutex_release(&jffs2_lock);
         rt_free(jffs2_file);
         return -ENOENT;
     }
@@ -286,7 +298,6 @@ static int dfs_jffs2_open(struct dfs_fd* file)
 
     if (oflag & O_DIRECTORY) /* operations about dir */
     {
-        rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
         if (oflag & O_CREAT) /* create a dir*/
         {
             /* fixme, should test file->path can end with '/' */
@@ -326,7 +337,6 @@ static int dfs_jffs2_open(struct dfs_fd* file)
     /* Creates a new file. The function fails if the file is already existing. */
     if (oflag & O_EXCL) mode |= JFFS2_O_EXCL;
 
-    rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
     result = jffs2_open(mte, 0, name, mode, jffs2_file);
     if (result != 0)
     {
@@ -619,20 +629,22 @@ static int dfs_jffs2_unlink(struct dfs_filesystem* fs, const char* path)
     struct stat s;
     cyg_mtab_entry * mte;
 
-    result = _find_fs(&mte, fs->dev_id);
-    if (result)
-    {
-        return -ENOENT;
-    }
-
     /* deal path */
     if (path[0] == '/')
     {
         path++;
     }
 
-    /* judge file type, dir is to be delete by rmdir, others by unlink */
+    /* Held from the lookup to the last use of mte (see dfs_jffs2_open) */
     rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
+    result = _find_fs(&mte, fs->dev_id);
+    if (result)
+    {
+        rt_mutex_release(&jffs2_lock);
+        return -ENOENT;
+    }
+
+    /* judge file type, dir is to be delete by rmdir, others by unlink */
     result = jffs2_ops_stat(mte, mte->root, path, &s);
     if (result)
     {
@@ -668,12 +680,6 @@ static int dfs_jffs2_rename(struct dfs_filesystem* fs,
     int result;
     cyg_mtab_entry * mte;
 
-    result = _find_fs(&mte, fs->dev_id);
-    if (result)
-    {
-        return -ENOENT;
-    }
-
     if (*oldpath == '/')
     {
         oldpath += 1;
@@ -682,7 +688,14 @@ static int dfs_jffs2_rename(struct dfs_filesystem* fs,
     {
         newpath += 1;
     }
+    /* Held from the lookup to the last use of mte (see dfs_jffs2_open) */
     rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
+    result = _find_fs(&mte, fs->dev_id);
+    if (result)
+    {
+        rt_mutex_release(&jffs2_lock);
+        return -ENOENT;
+    }
     result = jffs2_rename(mte, mte->root, oldpath, mte->root, newpath);
     rt_mutex_release(&jffs2_lock);
     if (result)
@@ -708,13 +721,15 @@ static int dfs_jffs2_stat(struct dfs_filesystem* fs, const char *path, struct st
         path++;
     }
 
+    /* Held from the lookup to the last use of mte (see dfs_jffs2_open) */
+    rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
     result = _find_fs(&mte, fs->dev_id);
     if (result)
     {
+        rt_mutex_release(&jffs2_lock);
         return -ENOENT;
     }
 
-    rt_mutex_take(&jffs2_lock, RT_WAITING_FOREVER);
     result = jffs2_ops_stat(mte, mte->root, path, &s);
     rt_mutex_release(&jffs2_lock);
 

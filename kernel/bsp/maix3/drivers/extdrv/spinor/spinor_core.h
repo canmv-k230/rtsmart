@@ -10,9 +10,19 @@
 #define SPINOR_PAGE_SIZE 256U
 #define SPINOR_SECTOR_SIZE 4096U
 #define SPINOR_BLOCK_SIZE 65536U
-/* RT-Thread QSPI transfer limits honored by the core. */
+/* RT-Thread QSPI transfer limits honored by the core. A single-line program
+ * goes through the K230 controller's 256-entry TX FIFO, and the controller
+ * releases hardware chip select when that FIFO runs empty. Opcode, address
+ * and data must therefore all fit before the transfer starts: a full page
+ * plus its header does not, and then an interrupt has to refill the FIFO
+ * within a few microseconds. A late refill ends the command early and leaves
+ * the end of the page unprogrammed. Half a page plus a five-byte header
+ * always fits. Single-line reads land in the 256-entry RX FIFO, which the
+ * controller overruns if it is not drained in time, so they are limited to
+ * what the FIFO holds. Multi-line reads use DMA. */
 #define SPINOR_READ_LIMIT 65536U
-#define SPINOR_WRITE_LIMIT SPINOR_PAGE_SIZE
+#define SPINOR_SINGLE_LINE_READ_LIMIT 256U
+#define SPINOR_WRITE_LIMIT (SPINOR_PAGE_SIZE / 2)
 
 /* JEDEC commands and status bits shared by SPI NOR devices. */
 #define SPINOR_OP_READ_ID 0x9f

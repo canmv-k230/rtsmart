@@ -1,10 +1,12 @@
 # RT-Thread building script for component
 
+import os
 from building import *
 
 cwd = GetCurrentDir()
 src = Glob('*.c')
-CPPPATH = [cwd]
+zdir = os.path.normpath(os.path.join(cwd, '..', 'jffs2', 'cyg', 'compress'))
+CPPPATH = [cwd, zdir]
 
 group = DefineGroup('Filesystem', src, depend = ['RT_USING_DFS','RT_USING_DFS_CROMFS'], CPPPATH = CPPPATH)
 

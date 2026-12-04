@@ -124,6 +124,11 @@ int spinand_flash_init(struct aic_spinand *flash);
 int spinand_read_page(struct aic_spinand *flash, uint32_t page, uint8_t *data,
                       uint32_t data_len, uint8_t *spare, uint32_t spare_len);
 int spinand_block_isbad(struct aic_spinand *flash, uint16_t blk);
+/* Raw (ECC disabled, ECC status ignored) OOB read; caller holds flash->lock. */
+int spinand_read_oob_raw(struct aic_spinand *flash, uint32_t page, uint32_t oob_off,
+                         uint8_t *buf, uint32_t len);
+/* Raw 0x00 bad-block marker in page 0 OOB bytes 0-1, no read/erase; caller holds flash->lock. */
+int spinand_markbad_raw(struct aic_spinand *flash, uint16_t blk);
 int spinand_get_status(struct aic_spinand *flash, uint16_t blk);
 int spinand_set_status(struct aic_spinand *flash, uint16_t blk, uint16_t pos, uint16_t status);
 int spinand_continuous_read(struct aic_spinand *flash, uint32_t page, uint8_t *data,

@@ -59,9 +59,27 @@ static int parse_tag_k230_rtapp(const struct tag *tag)
 	return 0;
 }
 
+static int parse_tag_k230_ota(const struct tag *tag)
+{
+	/* An SPL may pass a shorter (older) or longer (newer) tag than this
+	 * kernel knows: take what both have and zero the rest, never reading
+	 * past the tag. k230_atag_parse() checked size against the list end. */
+	rt_size_t payload = tag->hdr.size * sizeof(rt_uint32_t) - sizeof(struct tag_header);
+
+	if (payload > sizeof(g_atag_info.ota))
+		payload = sizeof(g_atag_info.ota);
+	rt_memset(&g_atag_info.ota, 0, sizeof(g_atag_info.ota));
+	rt_memcpy(&g_atag_info.ota, &tag->u.k230_ota, payload);
+	g_atag_info.ota.fw_ver_str[sizeof(g_atag_info.ota.fw_ver_str) - 1] = '\0';
+	g_atag_info.ota_valid = RT_TRUE;
+
+	return 0;
+}
+
 __tagtable(ATAG_CORE, parse_tag_k230_core);
 __tagtable(ATAG_K230_DDR_SIZE, parse_tag_k230_ddr_size);
 __tagtable(ATAG_K230_RTAPP, parse_tag_k230_rtapp);
+__tagtable(ATAG_K230_OTA, parse_tag_k230_ota);
 
 static int parse_tag(const struct tag *tag)
 {
@@ -177,6 +195,25 @@ rt_bool_t k230_atag_get_rtapp_loadaddr(rt_uint64_t *addr)
 
 	if (addr) {
 		*addr = g_atag_info.rtapp_load_addr;
+	}
+
+	return RT_TRUE;
+}
+
+rt_bool_t k230_atag_get_ota(struct tag_k230_ota *ota)
+{
+	if (!g_atag_parsed) {
+		if (k230_atag_parse(NULL) != 0) {
+			return RT_FALSE;
+		}
+	}
+
+	if (!g_atag_info.ota_valid) {
+		return RT_FALSE;
+	}
+
+	if (ota) {
+		*ota = g_atag_info.ota;
 	}
 
 	return RT_TRUE;

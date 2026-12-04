@@ -1293,15 +1293,17 @@ int mount(int argc, char *argv[])
 
         rt_kprintf("filesystem  device  mountpoint\n");
         rt_kprintf("----------  ------  ----------\n");
+        dfs_lock();
         for (iter = &filesystem_table[0];
                 iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
         {
-            if ((iter != NULL) && (iter->path != NULL))
+            if (!iter->mounting && iter->path != NULL)
             {
                 rt_kprintf("%-10s  %-6s  %-s\n",
-                        iter->ops->name, iter->dev_id->parent.name, iter->path);
+                        iter->ops->name, iter->dev_id ? iter->dev_id->parent.name : "-", iter->path);
             }
         }
+        dfs_unlock();
         return 0;
     }
     else if (argc == 4)

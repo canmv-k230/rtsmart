@@ -129,12 +129,22 @@ static void spinand_cache_op_adjust_colum(struct aic_spinand *flash, uint16_t bl
     *column |= plane << shift;
 }
 
+/*
+ * Single-line PIO transfers on DW SSI with hardware CS cannot rely on FIFO
+ * refill/drain interrupts at high SPI clocks (256-entry TX/RX FIFOs). Keep
+ * 1-line program loads <= 128 B (opcode + 2B column + data fits in one TX FIFO)
+ * and 1-line cache reads <= 256 B (fits in one RX FIFO).
+ */
+#define SPINAND_SINGLE_LINE_WRITE_LIMIT 128U
+#define SPINAND_SINGLE_LINE_READ_LIMIT  256U
+
 struct spi_nand_cmd_cfg cmd_cfg_table[] = {
     /*opcode    opcode_bits addr_bytes	addr_bits	dummy_bytes	data_nbits*/
     { SPINAND_CMD_READ_FROM_CACHE, 1, 2, 1, 1, 1 },
     { SPINAND_CMD_READ_FROM_CACHE_X2, 1, 2, 1, 1, 2 },
     { SPINAND_CMD_READ_FROM_CACHE_X4, 1, 2, 1, 1, 4 },
     { SPINAND_CMD_PROG_LOAD, 1, 2, 1, 0, 1 },
+    { SPINAND_CMD_PROG_LOAD_RDM_DATA, 1, 2, 1, 0, 1 },
     { SPINAND_CMD_PROG_LOAD_X4, 1, 2, 1, 0, 4 },
     { SPINAND_CMD_END },
 };
@@ -269,16 +279,43 @@ spinand_isbusy_out:
 int spinand_write_to_cache_op(struct aic_spinand *flash, uint16_t column, uint8_t *buf,
                               uint32_t count)
 {
-    struct spi_nand_cmd_cfg *cfg;
+    struct spi_nand_cmd_cfg *cfg, *rdm_cfg;
+    uint32_t done;
 
-    if (flash->qspi_dl_width == 4)
+    if (flash->qspi_dl_width == 4) {
         cfg = spi_nand_lookup_cmd_cfg_table(SPINAND_CMD_PROG_LOAD_X4,
                                             flash->info->cmd);
-    else
-        cfg = spi_nand_lookup_cmd_cfg_table(SPINAND_CMD_PROG_LOAD,
-                                            flash->info->cmd);
+        if (!cfg)
+            return -SPINAND_ERR;
+        return aic_spinand_transfer_message(flash, cfg, column, buf, NULL, count);
+    }
 
-    return aic_spinand_transfer_message(flash, cfg, column, buf, NULL, count);
+    cfg = spi_nand_lookup_cmd_cfg_table(SPINAND_CMD_PROG_LOAD, flash->info->cmd);
+    if (!cfg)
+        return -SPINAND_ERR;
+    if (count <= SPINAND_SINGLE_LINE_WRITE_LIMIT)
+        return aic_spinand_transfer_message(flash, cfg, column, buf, NULL, count);
+
+    rdm_cfg = spi_nand_lookup_cmd_cfg_table(SPINAND_CMD_PROG_LOAD_RDM_DATA,
+                                            flash->info->cmd);
+    if (!rdm_cfg)
+        return -SPINAND_ERR;
+
+    /* First chunk uses 02h (clears rest of cache to 0xFF); rest use 84h (random load). */
+    for (done = 0; done < count; ) {
+        uint32_t chunk = count - done;
+        int ret;
+
+        if (chunk > SPINAND_SINGLE_LINE_WRITE_LIMIT)
+            chunk = SPINAND_SINGLE_LINE_WRITE_LIMIT;
+        ret = aic_spinand_transfer_message(flash, (done == 0) ? cfg : rdm_cfg,
+                                           (uint32_t)(column + done),
+                                           buf + done, NULL, chunk);
+        if (ret != SPINAND_SUCCESS)
+            return ret;
+        done += chunk;
+    }
+    return SPINAND_SUCCESS;
 }
 
 static int spinand_write_reg_op(struct aic_spinand *flash, uint8_t reg, uint8_t val)
@@ -288,9 +325,16 @@ static int spinand_write_reg_op(struct aic_spinand *flash, uint8_t reg, uint8_t 
     return aic_spinand_transfer_message(flash, &cfg, (uint32_t)reg, &val, NULL, 1);
 }
 
+/*
+ * Every caller read-modify-writes the config register. This driver never uses
+ * the OTP area, so OTP-E is always written as 0: a bad register read must not
+ * switch page reads to the OTP pages (and leave main-array erase/program
+ * ignored until a power cycle). The vendors' permanent OTP/SR-1 lock bits only
+ * take effect with OTP-E set, so this also keeps them from being committed.
+ */
 static int spinand_set_cfg(struct aic_spinand *flash, uint8_t cfg)
 {
-    return spinand_write_reg_op(flash, REG_CFG, cfg);
+    return spinand_write_reg_op(flash, REG_CFG, cfg & ~CFG_OTP_ENABLE);
 }
 
 int spinand_write_enable_op(struct aic_spinand *flash)
@@ -409,8 +453,25 @@ int spinand_read_from_cache_op(struct aic_spinand *flash, uint16_t column, uint8
     else
         cfg = spi_nand_lookup_cmd_cfg_table(SPINAND_CMD_READ_FROM_CACHE,
                                             flash->info->cmd);
+    if (!cfg)
+        return -SPINAND_ERR;
 
-    return aic_spinand_transfer_message(flash, cfg, column, NULL, buf, count);
+    if (flash->qspi_dl_width != 1 || count <= SPINAND_SINGLE_LINE_READ_LIMIT)
+        return aic_spinand_transfer_message(flash, cfg, column, NULL, buf, count);
+
+    for (uint32_t done = 0; done < count; ) {
+        uint32_t chunk = count - done;
+        int ret;
+
+        if (chunk > SPINAND_SINGLE_LINE_READ_LIMIT)
+            chunk = SPINAND_SINGLE_LINE_READ_LIMIT;
+        ret = aic_spinand_transfer_message(flash, cfg, (uint32_t)(column + done),
+                                           NULL, buf + done, chunk);
+        if (ret != SPINAND_SUCCESS)
+            return ret;
+        done += chunk;
+    }
+    return SPINAND_SUCCESS;
 }
 
 #ifdef AIC_SPINAND_CONT_READ
@@ -511,7 +572,7 @@ int spinand_flash_init(struct aic_spinand* flash)
         goto exit_spinand_init;
     }
 
-    /* Enable quad mode */
+    /* Enable quad mode; spinand_set_cfg() also takes the device out of OTP mode */
     if ((result = spinand_config_set(flash, CFG_QUAD_ENABLE, CFG_QUAD_ENABLE)) != SPINAND_SUCCESS) {
         goto exit_spinand_init;
     }
@@ -789,6 +850,128 @@ int spinand_block_isbad(struct aic_spinand *flash, uint16_t blk)
     return spinand_isbad(flash, blk);
 }
 
+/*
+ * Read len OOB bytes starting at OOB offset oob_off of a page with the on-die
+ * ECC disabled and the ECC status ignored, like U-Boot's MTD_OPS_RAW read in
+ * spinand_isbad(). An uncorrectable page therefore still yields its raw
+ * bad-block marker instead of an error. ECC-E is restored to its previous
+ * state before returning. Caller must hold flash->lock.
+ */
+int spinand_read_oob_raw(struct aic_spinand *flash, uint32_t page, uint32_t oob_off,
+                         uint8_t *buf, uint32_t len)
+{
+    uint8_t cfg = 0;
+    uint8_t status;
+    uint16_t column;
+    int result, restore;
+
+    if (!flash || !flash->info || !flash->oobbuf || !buf || !len ||
+        oob_off > flash->info->oob_size || len > flash->info->oob_size - oob_off)
+        return -SPINAND_ERR;
+
+    result = spinand_read_cfg(flash, &cfg);
+    if (result != SPINAND_SUCCESS)
+        return result;
+
+    if (cfg & CFG_ECC_ENABLE) {
+        result = spinand_set_cfg(flash, cfg & ~CFG_ECC_ENABLE);
+        if (result != SPINAND_SUCCESS)
+            return result;
+    }
+
+    result = spinand_load_page_op(flash, page);
+    if (result == SPINAND_SUCCESS && spinand_isbusy(flash, &status))
+        result = -SPINAND_ERR;
+
+    if (result == SPINAND_SUCCESS) {
+        column = flash->info->page_size;
+        spinand_cache_op_adjust_colum(flash, page / flash->info->pages_per_eraseblock,
+                                      &column);
+        result = spinand_read_from_cache_op(flash, column, flash->oobbuf,
+                                            flash->info->oob_size);
+        if (result == SPINAND_SUCCESS)
+            memcpy(buf, flash->oobbuf + oob_off, len);
+    }
+
+    if (cfg & CFG_ECC_ENABLE) {
+        restore = spinand_set_cfg(flash, cfg);
+        if (restore != SPINAND_SUCCESS) {
+            LOG_E("failed to restore ECC-E after raw OOB read (%d)\n", restore);
+            if (result == SPINAND_SUCCESS)
+                result = restore;
+        }
+    }
+
+    return result;
+}
+
+/*
+ * Program 0x00 into OOB bytes 0-1 of the block's first page with the on-die
+ * ECC disabled, without reading or erasing the block first. Programming only
+ * clears bits, so this marks a block whose erase or program failed and whose
+ * page 0 no longer passes ECC, where spinand_block_markbad() gives up (its
+ * ECC-on isbad() check fails and it returns without writing). Verify the
+ * result with spinand_read_oob_raw(). Caller must hold flash->lock.
+ */
+int spinand_markbad_raw(struct aic_spinand *flash, uint16_t blk)
+{
+    uint8_t cfg = 0;
+    uint8_t status;
+    uint16_t column;
+    uint32_t page;
+    int result, restore;
+
+    if (!flash || !flash->info || !flash->oobbuf || flash->info->oob_size < 2)
+        return -SPINAND_ERR;
+
+    page = (uint32_t)blk * flash->info->pages_per_eraseblock;
+
+    if (flash->info->is_die_select == 1) {
+        result = spinand_die_select(flash, SPINAND_DIE_ID0);
+        if (result != SPINAND_SUCCESS)
+            return result;
+    }
+
+    result = spinand_read_cfg(flash, &cfg);
+    if (result != SPINAND_SUCCESS)
+        return result;
+
+    if (cfg & CFG_ECC_ENABLE) {
+        result = spinand_set_cfg(flash, cfg & ~CFG_ECC_ENABLE);
+        if (result != SPINAND_SUCCESS)
+            return result;
+    }
+
+    memset(flash->oobbuf, 0xFF, flash->info->oob_size);
+    flash->oobbuf[0] = 0x00;
+    flash->oobbuf[1] = 0x00;
+    column = flash->info->page_size;
+    spinand_cache_op_adjust_colum(flash, blk, &column);
+
+    result = spinand_write_enable_op(flash);
+    if (result == SPINAND_SUCCESS)
+        result = spinand_write_to_cache_op(flash, column, flash->oobbuf,
+                                           flash->info->oob_size);
+    if (result == SPINAND_SUCCESS)
+        result = spinand_program_op(flash, page);
+    if (result == SPINAND_SUCCESS) {
+        /* A failed program may still have cleared the marker bits: caller re-reads */
+        if (spinand_isbusy(flash, &status) != SPINAND_SUCCESS || (status & STATUS_PROG_FAILED))
+            result = -SPINAND_ERR;
+    }
+
+    if (cfg & CFG_ECC_ENABLE) {
+        restore = spinand_set_cfg(flash, cfg);
+        if (restore != SPINAND_SUCCESS) {
+            LOG_E("failed to restore ECC-E after raw bad-block mark (%d)\n", restore);
+            if (result == SPINAND_SUCCESS)
+                result = restore;
+        }
+    }
+
+    return result;
+}
+
 int spinand_get_status(struct aic_spinand *flash, uint16_t blk)
 {
     if (!flash) {
@@ -923,11 +1106,12 @@ int spinand_write_page(struct aic_spinand* flash, uint32_t page, const uint8_t* 
     }
 
     if (data && data_len) {
-        memset(flash->databuf, 0xFF, nbytes);
-        memcpy(flash->databuf, data, data_len);
+        nbytes = flash->info->page_size;
+        if (data_len < nbytes)
+            memset(flash->databuf + data_len, 0xFF, nbytes - data_len);
+        memcpy(flash->databuf, data, data_len > nbytes ? nbytes : data_len);
 
         buf = flash->databuf;
-        nbytes = flash->info->page_size;
     }
 
     if (spare && spare_len) {

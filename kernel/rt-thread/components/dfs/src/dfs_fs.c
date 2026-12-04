@@ -92,7 +92,7 @@ struct dfs_filesystem *dfs_filesystem_lookup(const char *path)
     for (iter = &filesystem_table[0];
             iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
     {
-        if ((iter->path == NULL) || (iter->ops == NULL))
+        if ((iter->path == NULL) || (iter->ops == NULL) || iter->mounting)
             continue;
 
         fspath = strlen(iter->path);
@@ -130,7 +130,7 @@ const char *dfs_filesystem_get_mounted_path(struct rt_device *device)
             iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
     {
         /* find the mounted device */
-        if (iter->ops == NULL) continue;
+        if (iter->ops == NULL || iter->mounting) continue;
         else if (iter->dev_id == device)
         {
             path = iter->path;
@@ -295,7 +295,7 @@ int dfs_mount(const char   *device_name,
         if (iter->ops == NULL)
             (fs == NULL) ? (fs = iter) : 0;
         /* check if the PATH is mounted */
-        else if (strcmp(iter->path, path) == 0)
+        else if (strcmp(iter->path, fullpath) == 0)
         {
             rt_set_errno(-EINVAL);
             goto err1;
@@ -313,6 +313,7 @@ int dfs_mount(const char   *device_name,
     fs->path   = fullpath;
     fs->ops    = *ops;
     fs->dev_id = dev_id;
+    fs->mounting = RT_TRUE;
     /* For UFS, record the real filesystem name */
     fs->data = (void *) filesystemtype;
 
@@ -348,6 +349,9 @@ int dfs_mount(const char   *device_name,
         goto err1;
     }
 
+    dfs_lock();
+    fs->mounting = RT_FALSE;
+    dfs_unlock();
     return 0;
 
 err1:
@@ -385,7 +389,7 @@ int dfs_unmount(const char *specialfile)
             iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
     {
         /* check if the PATH is mounted */
-        if ((iter->path != NULL) && (strcmp(iter->path, fullpath) == 0))
+        if (!iter->mounting && (iter->path != NULL) && (strcmp(iter->path, fullpath) == 0))
         {
             fs = iter;
             break;
@@ -574,7 +578,7 @@ int dfs_unmount_device(rt_device_t dev)
             iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
     {
         /* check if the PATH is mounted */
-        if (strcmp(iter->dev_id->parent.name, dev->parent.name) == 0)
+        if (!iter->mounting && dev != RT_NULL && iter->dev_id == dev)
         {
             fs = iter;
             break;

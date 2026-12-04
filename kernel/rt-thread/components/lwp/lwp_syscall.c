@@ -830,11 +830,84 @@ static size_t sys_ioctl_arg_size(int fd, unsigned long cmd)
     }
 }
 
-int sys_ioctl(int fd, unsigned long cmd, void* data)
+#ifdef RT_USING_USERSPACE
+/* The block device a devfs descriptor refers to, or NULL */
+static rt_device_t sys_ioctl_block_device(struct dfs_fd *d)
+{
+    rt_device_t dev;
+
+    if (!dfs_fd_is_driver_file(d) || rt_strcmp(d->fnode->fs->ops->name, "devfs") != 0 ||
+        !d->fnode->path || d->fnode->path[0] != '/' || d->fnode->path[1] == '\0')
+        return RT_NULL;
+    dev = rt_device_find(&d->fnode->path[1]);
+    if (!dev || (void *)dev != d->fnode->data || dev->type != RT_Device_Class_Block)
+        return RT_NULL;
+    return dev;
+}
+
+/*
+ * RT_DEVICE_CTRL_BLK_* on a block device. The drivers use the argument as a
+ * kernel pointer (rt_memcpy() into it, an erase range read out of it), and
+ * the kernel runs at VA == PA, so passing the user's pointer through let any
+ * process write kernel memory via /dev/sd0, /dev/bin_ab, ... Each command
+ * goes through a kernel copy instead. AUTOREFRESH has no handler in the tree
+ * and no defined argument, so it is refused.
+ */
+static int sys_ioctl_block(struct dfs_fd *d, int cmd, void *data)
 {
     int ret;
+
+    switch (cmd)
+    {
+    case RT_DEVICE_CTRL_BLK_GETGEOME:
+    {
+        struct rt_device_blk_geometry geom;
+
+        if (!lwp_user_accessable(data, sizeof(geom)))
+            return -EFAULT;
+        rt_memset(&geom, 0, sizeof(geom));
+        ret = dfs_file_ioctl(d, cmd, &geom);
+        if (ret == 0 && lwp_put_to_user(data, &geom, sizeof(geom)) != sizeof(geom))
+            ret = -EFAULT;
+        return ret;
+    }
+    case RT_DEVICE_CTRL_BLK_PARTITION:
+    {
+        struct dfs_partition part;
+
+        if (!lwp_user_accessable(data, sizeof(part)))
+            return -EFAULT;
+        rt_memset(&part, 0, sizeof(part));
+        ret = dfs_file_ioctl(d, cmd, &part);
+        part.lock = RT_NULL; /* a kernel semaphore: its address stays in the kernel */
+        if (ret == 0 && lwp_put_to_user(data, &part, sizeof(part)) != sizeof(part))
+            ret = -EFAULT;
+        return ret;
+    }
+    case RT_DEVICE_CTRL_BLK_ERASE:
+    {
+        rt_uint32_t range[2];
+
+        if (!lwp_user_accessable(data, sizeof(range)) ||
+            lwp_get_from_user(range, data, sizeof(range)) != sizeof(range))
+            return -EFAULT;
+        return dfs_file_ioctl(d, cmd, range);
+    }
+    case RT_DEVICE_CTRL_BLK_SYNC:
+        return dfs_file_ioctl(d, cmd, RT_NULL);
+    default:
+        return -ENOSYS;
+    }
+}
+#endif
+
+int sys_ioctl(int fd, unsigned long request, void* data)
+{
+    int ret;
+    /* DFS dispatches 32-bit commands. Validate that same value on RV64. */
+    unsigned int cmd = (unsigned int)request;
     int tagged = (cmd & DFS_FCNTL_TAG_MASK) == DFS_FCNTL_TAG;
-    unsigned long c = tagged ? (cmd & ~(unsigned long)DFS_FCNTL_TAG_MASK) : cmd;
+    unsigned int c = tagged ? (cmd & ~DFS_FCNTL_TAG_MASK) : cmd;
 
     /* Record locks: decided and run on one pinned descriptor, so another
      * thread's dup2()/close() cannot turn a driver's command into a lock on
@@ -868,6 +941,25 @@ int sys_ioctl(int fd, unsigned long cmd, void* data)
         return ret;
     }
 #ifdef RT_USING_USERSPACE
+    /* Block device commands (sys_ioctl_block()). The same numbers are char,
+     * console and netif commands on other devices (0x40 is also
+     * RT_DEVICE_CTRL_CHAR_STREAM), which keep their old path. Decided and run
+     * on one pinned descriptor, so a dup2() cannot swap a block device in
+     * after the check. */
+    if (!tagged && c >= RT_DEVICE_CTRL_BLK_GETGEOME && c <= RT_DEVICE_CTRL_BLK_PARTITION)
+    {
+        struct dfs_fd *d = fd_get_ref(fd);
+
+        if (!d)
+            return -EBADF;
+        if (sys_ioctl_block_device(d))
+            ret = sys_ioctl_block(d, (int)c, data);
+        else
+            ret = dfs_file_ioctl(d, (int)c, data); /* what ioctl() -> fcntl() does for these */
+        fd_put(d);
+        return ret;
+    }
+
     size_t size = sys_ioctl_arg_size(fd, cmd);
 
     if (size && !lwp_user_accessable(data, size))

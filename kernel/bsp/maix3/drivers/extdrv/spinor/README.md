@@ -81,7 +81,8 @@ in the core, not chip-specific code.
   erase blocks, so each block is one block-erase command.
 - Page programs are polled without sleeping for up to 1 ms; erases sleep
   between status polls.
-- Writes split at page boundaries; reads at 64 KiB per transfer.
+- Writes split at page boundaries and into programs of at most 128 bytes;
+  reads at 64 KiB per transfer, or 256 bytes when reads use one line.
 
 ## Concurrency and verification
 
@@ -126,8 +127,16 @@ gone first.
 - **Protection.** No unlock. Chips that power up locked fail every program
   with `-RT_EIO`.
 - **Size and dies.** One chip select, one die, capacity below 4 GiB.
-- **Transport.** The K230 controller's limits apply: 64 KiB per read, 256
-  bytes per write, 8-bit data width.
+- **Transport.** The K230 controller's limits apply: 64 KiB per read and
+  8-bit data width. Programs carry at most 128 bytes: the controller
+  releases hardware chip select when its 256-entry TX FIFO runs empty, so
+  the opcode, address and data of a single-line program must all fit in the
+  FIFO before the transfer starts. A full page plus header does not fit.
+  Its tail would depend on an interrupt-driven refill, and a late refill
+  ends the program early. Single-line reads are limited to the 256-entry RX
+  FIFO for the same reason: the controller does not pause when the FIFO is
+  full, and a late drain loses data. The bus driver reports both cases as
+  `-RT_EIO`.
 
 There are no automated tests; board boot, reboot and read/write checks are
 needed for each change.

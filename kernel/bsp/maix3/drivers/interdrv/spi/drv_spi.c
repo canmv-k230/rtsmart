@@ -80,6 +80,16 @@ typedef struct {
     uint8_t                 rdse;
     uint8_t                 rdsd;
     uint32_t                ser;
+    /* The device's chip select is the controller's hardware CS: asked for
+     * (hard_cs), or a SER bit whose CS function is routed to a pin (devices
+     * without soft_cs). The controller releases it whenever the TX FIFO runs
+     * empty, so a late refill would split one command in two. */
+    rt_bool_t               hard_cs;
+    /* Failure of the transfer in progress (bus lock held). xfer() returns 0
+     * both for a failure and for a successful command-only message, so it
+     * hands this to errno as its last action, after every IPC call that
+     * could overwrite thread->error. */
+    rt_err_t                xfer_err;
     struct rt_event         event;
     void*                   dma_buf;
     void*                   pio_tx_buf;
@@ -149,6 +159,35 @@ static uint32_t dw_spi_find_ser_by_fpioa(dw_spi_bus_t* spi_bus, rt_bool_t mapped
         }
     }
 
+    return 0;
+}
+
+/* Whether a CS line selected in ser is routed to a pin through FPIOA */
+static rt_bool_t dw_spi_ser_has_mapped_cs(dw_spi_bus_t* spi_bus, uint32_t ser)
+{
+    uint8_t idx = spi_bus->hw->idx;
+
+    if (idx >= sizeof(dw_spi_cs_funcs) / sizeof(dw_spi_cs_funcs[0])) {
+        return RT_FALSE;
+    }
+
+    for (uint8_t i = 0; i < DW_SPI_MAX_CS; i++) {
+        if ((ser & BIT(i)) && dw_spi_cs_funcs[idx][i] != FUNC_MAX &&
+            drv_fpioa_find_pin_by_func(dw_spi_cs_funcs[idx][i]) >= 0) {
+            return RT_TRUE;
+        }
+    }
+
+    return RT_FALSE;
+}
+
+/* Record why the transfer in progress failed (first cause wins); returns 0,
+ * the length a failed xfer() reports. See dw_spi_bus_t.xfer_err. */
+static rt_uint32_t dw_spi_xfer_failed(dw_spi_bus_t* spi_bus, rt_err_t err)
+{
+    if (spi_bus->xfer_err == RT_EOK) {
+        spi_bus->xfer_err = (err != RT_EOK) ? err : -RT_EIO;
+    }
     return 0;
 }
 
@@ -654,6 +693,17 @@ static rt_err_t dw_spi_standard_run_to(dw_spi_reg_t* spi, dw_spi_bus_t* spi_bus,
             return -RT_ETIMEOUT;
         }
 
+        /* With hardware chip select the controller ends the transfer, and
+         * releases CS, as soon as the TX FIFO runs empty. If that already
+         * happened, the rest of the data would go out as a new command. */
+        if (spi_bus->hard_cs && readl(&spi->txflr) == 0 && !(readl(&spi->sr) & DW_SSI_SR_BUSY)) {
+            LOG_E("spi%d TX FIFO ran empty after %u of %u frames, hardware CS released mid-transfer",
+                  spi_bus->hw->idx, (uint32_t)(sxfer->send_done + sxfer->send_chunk - sxfer->xfer.send_length),
+                  (uint32_t)sxfer->send_total);
+            rt_set_errno(-RT_EIO);
+            return -RT_EIO;
+        }
+
         if (dw_spi_fifo_push(&sxfer->xfer, spi) != RT_EOK) {
             LOG_E("spi%d tx fifo push error", spi_bus->hw->idx);
             return -RT_ERROR;
@@ -740,6 +790,21 @@ static rt_err_t dw_spi_standard_run_tr(dw_spi_reg_t* spi, dw_spi_bus_t* spi_bus,
     return tx_complete ? RT_EOK : -RT_EIO;
 }
 
+/* In master mode the controller keeps clocking data in whether or not the RX
+ * FIFO has room, so a late drain loses frames. Report that at once instead of
+ * waiting for frames that will never arrive. */
+static rt_err_t dw_spi_check_rx_overflow(dw_spi_reg_t* spi, dw_spi_bus_t* spi_bus)
+{
+    if (!(readl(&spi->risr) & DW_SSI_IMR_RXO)) {
+        return RT_EOK;
+    }
+
+    readl(&spi->rxoicr);
+    LOG_E("spi%d RX FIFO overflow, received data lost", spi_bus->hw->idx);
+    rt_set_errno(-RT_EIO);
+    return -RT_EIO;
+}
+
 static rt_err_t dw_spi_standard_run_ro(dw_spi_reg_t* spi, dw_spi_bus_t* spi_bus, struct rt_qspi_message* msg,
                                        dw_spi_standard_xfer_t* sxfer)
 {
@@ -749,6 +814,7 @@ static rt_err_t dw_spi_standard_run_ro(dw_spi_reg_t* spi, dw_spi_bus_t* spi_bus,
     (void)msg;
 
     rt_event_control(&spi_bus->event, RT_IPC_CMD_RESET, 0);
+    readl(&spi->rxoicr);
     writel(spi_bus->ser, &spi->ser);
     writel(1, &spi->ssienr);
     writel(dw_spi_standard_get_imr(sxfer), &spi->imr);
@@ -766,6 +832,9 @@ static rt_err_t dw_spi_standard_run_ro(dw_spi_reg_t* spi, dw_spi_bus_t* spi_bus,
         if (dw_spi_fifo_pop(&sxfer->xfer, spi) != RT_EOK) {
             LOG_E("spi%d rx fifo pop error", spi_bus->hw->idx);
             return -RT_ERROR;
+        }
+        if (dw_spi_check_rx_overflow(spi, spi_bus) != RT_EOK) {
+            return -RT_EIO;
         }
 
         if (sxfer->xfer.recv_length == 0) {
@@ -789,13 +858,21 @@ static rt_err_t dw_spi_standard_run_epromread(dw_spi_reg_t* spi, dw_spi_bus_t* s
     rt_err_t    err;
 
     rt_event_control(&spi_bus->event, RT_IPC_CMD_RESET, 0);
-    writel(spi_bus->ser, &spi->ser);
+    /*
+     * EEPROM read sends the TX FIFO, then switches to receive as soon as the
+     * FIFO runs empty. Select the slave only after the whole header is queued:
+     * with SER set first, the transfer starts on the first byte and the FIFO
+     * polling between pushes can let it drain after the opcode, so the device
+     * misses its address and the read returns garbage (typically 0xFF).
+     */
+    readl(&spi->rxoicr);
     writel(1, &spi->ssienr);
     if (dw_spi_fifo_push(&sxfer->xfer, spi) != RT_EOK) {
         LOG_E("spi%d tx fifo prime error", spi_bus->hw->idx);
         return -RT_ERROR;
     }
     writel(dw_spi_standard_get_imr(sxfer), &spi->imr);
+    writel(spi_bus->ser, &spi->ser);
 
     while (1) {
         err = rt_event_recv(&spi_bus->event, BIT(SSI_TXE) | BIT(SSI_RXF), RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, 500, &event);
@@ -817,6 +894,9 @@ static rt_err_t dw_spi_standard_run_epromread(dw_spi_reg_t* spi, dw_spi_bus_t* s
             if (dw_spi_fifo_pop(&sxfer->xfer, spi) != RT_EOK) {
                 LOG_E("spi%d rx fifo pop error", spi_bus->hw->idx);
                 return -RT_ERROR;
+            }
+            if (dw_spi_check_rx_overflow(spi, spi_bus) != RT_EOK) {
+                return -RT_EIO;
             }
 
             if (sxfer->xfer.recv_length == 0) {
@@ -895,6 +975,11 @@ static rt_err_t drv_spi_configure(struct rt_spi_device* device, struct rt_spi_co
     writel(SSIC_AXI_BLW << 8, &spi->axiarlen);
     writel((dfs) | (mode << 8), &spi->ctrlr0);
     spi_bus->ser = dw_spi_get_ser(spi_bus, cfg);
+    /* A soft_cs device keeps its GPIO CS asserted across a FIFO underrun, so
+     * only a hardware CS that reaches a pin can split a command. The BIT(0)
+     * fallback with no CS pin routed drives nothing. */
+    spi_bus->hard_cs = (cfg->parent.hard_cs & DW_SPI_HARD_CS_MASK) != 0 ||
+                       (!(cfg->parent.soft_cs & 0x80) && dw_spi_ser_has_mapped_cs(spi_bus, spi_bus->ser));
 
     rt_memcpy(&dev->config, cfg, sizeof(struct rt_qspi_configuration));
 
@@ -908,11 +993,20 @@ static rt_uint32_t drv_spi_xfer(struct rt_spi_device* device, struct rt_spi_mess
     struct rt_qspi_message*       msg     = (struct rt_qspi_message*)message;
     struct rt_qspi_configuration* cfg     = (struct rt_qspi_configuration*)&dev->config;
 
+    rt_uint32_t                   ret;
+
+    spi_bus->xfer_err = RT_EOK;
     if (msg->qspi_data_lines > 1) {
-        return drv_spi_xfer_enhanced(spi_bus, cfg, msg);
+        ret = drv_spi_xfer_enhanced(spi_bus, cfg, msg);
+    } else {
+        ret = drv_spi_xfer_standard(spi_bus, cfg, msg);
     }
 
-    return drv_spi_xfer_standard(spi_bus, cfg, msg);
+    /* A failed transfer and a successful command-only one both return 0:
+     * errno tells them apart. Set last, so no IPC call (mutex, event, heap)
+     * made during the transfer can overwrite it. */
+    rt_set_errno(spi_bus->xfer_err);
+    return ret;
 }
 
 static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_configuration* cfg, struct rt_qspi_message* msg)
@@ -934,18 +1028,18 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
     if (err != RT_EOK) {
         LOG_E("spi%d xfer length %u is not aligned to data width %u", spi_bus->hw->idx, (uint32_t)total_bytes,
               cfg->parent.data_width);
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
 
     if (length > DW_SSI_MAX_XFER_FRAMES) {
         LOG_E("spi%d enhanced xfer length %u exceeds single transaction, caller must chunk", spi_bus->hw->idx,
               (uint32_t)total_bytes);
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
 
     if (msg->qspi_data_lines > cfg->qspi_dl_width) {
         LOG_E("data line is invalid");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (msg->qspi_data_lines == 2)
         spi_ff = SPI_FRF_DUAL_SPI;
@@ -955,31 +1049,31 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
         spi_ff = SPI_FRF_OCT_SPI;
     else {
         LOG_E("data line is invalid");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (cfg->parent.data_width & (msg->qspi_data_lines - 1)) {
         LOG_E("data line and data width do not match");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (msg->instruction.size & 3 || msg->instruction.size > 16 || msg->instruction.size == 12) {
         LOG_E("instruction size is invalid");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (msg->instruction.size && msg->instruction.qspi_lines != 1 && msg->instruction.qspi_lines != msg->qspi_data_lines) {
         LOG_E("instruction line is invalid");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (msg->address.size & 3 || msg->address.size > 32) {
         LOG_E("address size is invalid");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (msg->address.size && msg->address.qspi_lines != 1 && msg->address.qspi_lines != msg->qspi_data_lines) {
         LOG_E("address line is invalid");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (msg->instruction.size + msg->address.size == 0 && length == 0) {
         LOG_E("enhanced xfer requires inst, addr, or data");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     if (msg->instruction.size && msg->instruction.qspi_lines != 1) {
         trans_type = 2;
@@ -989,12 +1083,12 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             trans_type = trans_type ? trans_type : 1;
         else if (trans_type != 0) {
             LOG_E("instruction or address line is invalid");
-            return 0;
+            return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
         }
     }
     if (msg->dummy_cycles > 31) {
         LOG_E("dummy cycle is invalid");
-        return 0;
+        return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
     }
     writel(readl(&spi->ctrlr0) & ~(DW_SSI_CTRLR0_SPI_FRF_MASK | DW_SSI_CTRLR0_TMOD_MASK), &spi->ctrlr0);
 
@@ -1023,12 +1117,12 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             if (!clocks_per_frame || wait_cycles % clocks_per_frame) {
                 LOG_E("spi%d cannot represent %u TX dummy cycles with %u-bit frames on %u lines", spi_bus->hw->idx,
                       wait_cycles, cfg->parent.data_width, msg->qspi_data_lines);
-                return 0;
+                return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
             }
             dummy_frames = wait_cycles / clocks_per_frame;
             if (dummy_frames > DW_SSI_MAX_XFER_FRAMES - dma_frames) {
                 LOG_E("spi%d enhanced TX including dummy cycles exceeds one transaction", spi_bus->hw->idx);
-                return 0;
+                return dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
             }
             dummy_bytes = dummy_frames * cell_size;
             dma_frames += dummy_frames;
@@ -1058,7 +1152,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             uint32_t atw;
 
             if (src_buf == NULL) {
-                ret_length = 0;
+                ret_length = dw_spi_xfer_failed(spi_bus, -RT_EIO);
                 goto multi_cleanup;
             }
 
@@ -1066,7 +1160,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
                 dma_buf = dw_spi_get_dma_buf(spi_bus, dma_bytes);
                 if (dma_buf == NULL) {
                     LOG_E("spi%d alloc TX dummy bounce buf failed", spi_bus->hw->idx);
-                    ret_length = 0;
+                    ret_length = dw_spi_xfer_failed(spi_bus, -RT_EIO);
                     goto multi_cleanup;
                 }
                 rt_memset(dma_buf, 0, dummy_bytes);
@@ -1077,7 +1171,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
                 dma_buf = dw_spi_get_dma_buf(spi_bus, dma_bytes);
                 if (dma_buf == NULL) {
                     LOG_E("spi%d alloc dma bounce buf failed", spi_bus->hw->idx);
-                    ret_length = 0;
+                    ret_length = dw_spi_xfer_failed(spi_bus, -RT_EIO);
                     goto multi_cleanup;
                 }
                 rvv_memcpy(dma_buf, src_buf, dma_bytes);
@@ -1090,7 +1184,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             uint32_t atw;
 
             if (dst_buf == NULL) {
-                ret_length = 0;
+                ret_length = dw_spi_xfer_failed(spi_bus, -RT_EIO);
                 goto multi_cleanup;
             }
 
@@ -1103,7 +1197,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
                 dma_buf = dw_spi_get_dma_buf(spi_bus, total_bytes);
                 if (dma_buf == NULL) {
                     LOG_E("spi%d alloc dma bounce buf failed", spi_bus->hw->idx);
-                    ret_length = 0;
+                    ret_length = dw_spi_xfer_failed(spi_bus, -RT_EIO);
                     goto multi_cleanup;
                 }
 
@@ -1145,12 +1239,12 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
                             &event);
         if (err == -RT_ETIMEOUT) {
             LOG_E("spi%d enhanced dma timeout", spi_bus->hw->idx);
-            ret_length = 0;
+            ret_length = dw_spi_xfer_failed(spi_bus, -RT_ETIMEOUT);
             goto multi_cleanup;
         }
         if (event & BIT(SSI_AXIE)) {
             LOG_E("spi%d dma error", spi_bus->hw->idx);
-            ret_length = 0;
+            ret_length = dw_spi_xfer_failed(spi_bus, -RT_EIO);
             goto multi_cleanup;
         }
 
@@ -1160,7 +1254,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             dw_spi_wait_tx_complete(spi, 500) != RT_EOK) {
             LOG_E("spi%d enhanced tx drain timeout", spi_bus->hw->idx);
             rt_set_errno(-RT_ETIMEOUT);
-            ret_length = 0;
+            ret_length = dw_spi_xfer_failed(spi_bus, -RT_ETIMEOUT);
             goto multi_cleanup;
         }
 
@@ -1184,7 +1278,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             if (!clocks_per_frame || wait_cycles % clocks_per_frame) {
                 LOG_E("spi%d cannot represent %u command-only dummy cycles with %u-bit frames on %u lines",
                       spi_bus->hw->idx, wait_cycles, cfg->parent.data_width, msg->qspi_data_lines);
-                ret_length = 0;
+                ret_length = dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
                 goto multi_cleanup;
             }
             dummy_frames = wait_cycles / clocks_per_frame;
@@ -1261,7 +1355,7 @@ static rt_uint32_t drv_spi_xfer_enhanced(dw_spi_bus_t* spi_bus, struct rt_qspi_c
 
         if (dw_spi_wait_tx_complete(spi, 500) != RT_EOK) {
             LOG_E("spi%d enhanced inst/addr drain timeout", spi_bus->hw->idx);
-            ret_length = 0;
+            ret_length = dw_spi_xfer_failed(spi_bus, -RT_ETIMEOUT);
         } else {
             ret_length = (msg->instruction.size + msg->address.size) / 8;
         }
@@ -1301,13 +1395,13 @@ static rt_uint32_t drv_spi_xfer_standard(dw_spi_bus_t* spi_bus, struct rt_qspi_c
     if (err != RT_EOK) {
         LOG_E("spi%d xfer length %u is not aligned to data width %u", spi_bus->hw->idx, (uint32_t)total_bytes,
               cfg->parent.data_width);
-        ret_length = 0;
+        ret_length = dw_spi_xfer_failed(spi_bus, err);
         goto single_exit;
     }
 
     err = dw_spi_standard_get_add_frames(spi_bus, cfg, msg, &sxfer.add_frames);
     if (err != RT_EOK) {
-        ret_length = 0;
+        ret_length = dw_spi_xfer_failed(spi_bus, err);
         goto single_exit;
     }
 
@@ -1328,7 +1422,7 @@ static rt_uint32_t drv_spi_xfer_standard(dw_spi_bus_t* spi_bus, struct rt_qspi_c
 
     if (sxfer.tmod == SPI_TMOD_TR && sxfer.add_frames) {
         LOG_E("For read_write mode, instruction, address, dummy_cycles must be set to zero");
-        ret_length = 0;
+        ret_length = dw_spi_xfer_failed(spi_bus, -RT_EINVAL);
         goto single_exit;
     }
     frame_chunk = dw_spi_limit_xfer_frames(sxfer.total_frames);
@@ -1339,7 +1433,7 @@ static rt_uint32_t drv_spi_xfer_standard(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             LOG_E("alloc tx bounce buffer error");
         else
             LOG_E("invalid tx message");
-        ret_length = 0;
+        ret_length = dw_spi_xfer_failed(spi_bus, err);
         goto single_exit;
     }
 
@@ -1349,7 +1443,7 @@ static rt_uint32_t drv_spi_xfer_standard(dw_spi_bus_t* spi_bus, struct rt_qspi_c
             LOG_E("alloc rx bounce buffer error");
         else
             LOG_E("invalid rx message");
-        ret_length = 0;
+        ret_length = dw_spi_xfer_failed(spi_bus, err);
         goto single_done;
     }
 
@@ -1391,7 +1485,7 @@ static rt_uint32_t drv_spi_xfer_standard(dw_spi_bus_t* spi_bus, struct rt_qspi_c
         break;
     }
     if (err != RT_EOK) {
-        ret_length = 0;
+        ret_length = dw_spi_xfer_failed(spi_bus, err);
     }
 single_done:
     writel(0, &spi->ssienr);

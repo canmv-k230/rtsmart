@@ -36,6 +36,7 @@
 /* K230-specific ATAG extensions */
 #define ATAG_K230_DDR_SIZE	0x54410002	/* K230 DDR size information */
 #define ATAG_K230_RTAPP		0x54410003	/* K230 RTAPP preload information */
+#define ATAG_K230_OTA		0x54410004	/* K230 OTA active slot & boot info */
 
 struct tag_core {
     rt_uint32_t flags;
@@ -50,6 +51,19 @@ struct tag_k230_rtapp {
 	rt_uint64_t load_address;	/* RTAPP load address */
 };
 
+struct tag_k230_ota {
+	rt_uint8_t  booted_slot;	/* 0 = Slot A, 1 = Slot B */
+	rt_uint8_t  slot_state;		/* 0=EMPTY, 1=TRIAL, 2=GOOD, 3=BAD */
+	rt_uint8_t  boot_reason;	/* 0=NORMAL, 1=TRIAL, 2=LOAD_ERR, 3=TRIES, 4=FACTORY */
+	rt_uint8_t  tries_left;		/* Remaining trial boot attempts */
+	rt_uint8_t  wdt0_armed;		/* 1 if SPL armed WDT0 before booting RT-Smart */
+	rt_uint8_t  reserved[3];
+	rt_uint16_t wdt_timeout_sec;
+	rt_uint16_t flags;
+	rt_uint32_t fw_version;
+	char        fw_ver_str[32];
+};
+
 struct tag_header {
 	rt_uint32_t size;
 	rt_uint32_t tag;
@@ -61,6 +75,7 @@ struct tag {
         struct tag_core             core;
         struct tag_k230_ddr_size	k230_ddr;
         struct tag_k230_rtapp		k230_rtapp;
+        struct tag_k230_ota		k230_ota;
 	} u;
 };
 
@@ -78,6 +93,8 @@ struct k230_atag_info {
 	rt_uint64_t ddr_size;
 	rt_uint64_t rtapp_size;
 	rt_uint64_t rtapp_load_addr;
+	rt_bool_t   ota_valid;
+	struct tag_k230_ota ota;
 };
 
 /* ATAG parser table structure */
@@ -96,5 +113,6 @@ int k230_atag_parse(struct k230_atag_info *info);
 rt_uint64_t k230_atag_get_ddr_size(void);
 rt_bool_t k230_atag_get_rtapp_size(rt_uint64_t *size);
 rt_bool_t k230_atag_get_rtapp_loadaddr(rt_uint64_t *addr);
+rt_bool_t k230_atag_get_ota(struct tag_k230_ota *ota);
 
 #endif /* __K230_ATAG_RTT_H__ */

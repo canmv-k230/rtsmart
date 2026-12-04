@@ -26,6 +26,11 @@ static struct rt_mtd_nand_device partitions[sizeof(nand_parts) / sizeof(nand_par
 static struct rt_qspi_device nand_spi;
 static struct aic_spinand nand_flash;
 
+struct aic_spinand *board_spinand_get_flash(void)
+{
+    return nand_flash.IsInited ? &nand_flash : RT_NULL;
+}
+
 static int board_spinand_init(void)
 {
     rt_err_t ret;

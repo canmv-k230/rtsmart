@@ -20,6 +20,12 @@
 
 #include <dfs_fs.h>
 #include <dfs_posix.h>
+#include <sys/stat.h>
+
+#ifdef RT_USING_LWP
+#include <lwp.h>
+#include <lwp_pid.h>
+#endif
 
 #include <ioremap.h>
 #include <riscv_io.h>
@@ -122,8 +128,8 @@ static const struct dfs_mount_tbl* const auto_mount_table[SYSCTL_BOOT_MAX] = {
     },
     (const struct dfs_mount_tbl[]) {
         /* Nand Flash */
+#ifdef BSP_USING_SPI_NAND
         { "nand0", "/bin", "uffs", 0, 0 },
-#if CONFIG_RT_PARTITION_NUMBER >= 2
         { "nand1", "/sdcard", "uffs", 0, 0 },
 #endif
         { 0 },
@@ -152,6 +158,11 @@ static const struct dfs_mount_tbl* const auto_mount_table[SYSCTL_BOOT_MAX] = {
     },
 };
 
+#ifdef CONFIG_ENABLE_OTA
+extern rt_err_t ota_try_register_bin_ab(void);
+extern const char *ota_bin_ab_fstype(void);
+#endif
+
 static void mnt_mount_table(void)
 {
     int ret;
@@ -159,6 +170,9 @@ static void mnt_mount_table(void)
     int fd                      = -1;
     int mkfs_for_data_partition = 0;
     bool format_data_partition  = false;
+#ifdef CONFIG_ENABLE_OTA
+    bool has_bin_ab             = false;
+#endif
 #if defined(CONFIG_RT_AUTO_RESIZE_PARTITION)
     bool auto_mkfs_marker       = false;
 #endif
@@ -171,14 +185,33 @@ static void mnt_mount_table(void)
         rt_kprintf("invalid boot mode %d\n", boot_mode);
         return;
     }
+
+#ifdef CONFIG_ENABLE_OTA
+    if (ota_try_register_bin_ab() == RT_EOK && rt_device_find("bin_ab") != RT_NULL) {
+        has_bin_ab = true;
+    }
+#endif
+
     mnt_tbl = auto_mount_table[boot_mode];
 
     while (1) {
+        const char *dev_name;
+        const char *fs_type;
         if (!mnt_tbl->path) {
             break;
         }
 
-        ret = dfs_mount(mnt_tbl->device_name, mnt_tbl->path, mnt_tbl->filesystemtype,
+#ifdef CONFIG_ENABLE_OTA
+        if (has_bin_ab && rt_strcmp(mnt_tbl->path, "/bin") == 0) {
+            dev_name = "bin_ab";
+            fs_type = ota_bin_ab_fstype() ? ota_bin_ab_fstype() : mnt_tbl->filesystemtype;
+        } else
+#endif
+        {
+            dev_name = mnt_tbl->device_name;
+            fs_type = mnt_tbl->filesystemtype;
+        }
+        ret = dfs_mount(dev_name, mnt_tbl->path, fs_type,
                         mnt_tbl->rwflag, mnt_tbl->data);
         if (ret != 0)
             err = errno;
@@ -189,7 +222,7 @@ static void mnt_mount_table(void)
                 g_fs_mount_sdcard_succ = true;
             }
         } else {
-            rt_kprintf("mount fs[%s] on %s failed(%d), error %d.\n", mnt_tbl->filesystemtype, mnt_tbl->path, ret, err);
+            rt_kprintf("mount fs[%s] on %s failed(%d), error %d.\n", fs_type, mnt_tbl->path, ret, err);
 
             if ((0x00 == rt_strncmp("/data", mnt_tbl->path, sizeof("/data") - 1))
                 && (0x00 == rt_strncmp("elm", mnt_tbl->filesystemtype, sizeof("elm") - 1))) {
@@ -309,6 +342,107 @@ static void auto_exec_trusted_preload(const char *cmd_line)
   rt_free(cmd_copy);
 }
 
+#if defined(CONFIG_ENABLE_OTA) && defined(CONFIG_OTA_FS_RECOVER_CMD) && \
+    defined(RT_USING_LWP) && !defined(CONFIG_SECURE_BOOT_FIRMWARE_ENABLE)
+#define OTA_FS_RECOVER_HOOK 1
+#define OTA_FS_RECOVER_TIMEOUT_MS (120 * 1000)
+
+extern rt_bool_t ota_fs_revert_requested(void);
+
+static rt_bool_t ota_fs_journal_present(void)
+{
+  static const char *const journals[] = {
+    "/sdcard/.ota/journal", "/sdcard/.ota/journal.tmp",
+    "/data/.ota/journal",   "/data/.ota/journal.tmp",
+    "/bin/.ota/journal",    "/bin/.ota/journal.tmp",
+  };
+  struct stat st;
+
+  for (rt_size_t i = 0; i < sizeof(journals) / sizeof(journals[0]); i++) {
+    if (stat(journals[i], &st) == 0) {
+      return RT_TRUE;
+    }
+  }
+  return RT_FALSE;
+}
+
+/*
+ * RT-Smart-only images have no CanMV process to run k230_ota_fs_recover()
+ * before the application starts. When an FS overlay journal exists (an A/B
+ * overlay waiting for this slot's first boot, an interrupted swap) or SPL
+ * requested an FS-only revert, run the configured helper and wait for it.
+ */
+static void ota_run_fs_recover_hook(void)
+{
+  char *cmd_copy;
+  char *cursor;
+  char *argv[FINSH_ARG_MAX];
+  int argc = 0;
+  int pid;
+  rt_tick_t start;
+  struct stat st;
+
+  if (rt_strlen(CONFIG_OTA_FS_RECOVER_CMD) == 0) {
+    return;
+  }
+  if (!ota_fs_journal_present() && !ota_fs_revert_requested()) {
+    return;
+  }
+
+  cmd_copy = rt_strdup(CONFIG_OTA_FS_RECOVER_CMD);
+  if (cmd_copy == RT_NULL) {
+    return;
+  }
+  rt_memset(argv, 0x00, sizeof(argv));
+  cursor = cmd_copy;
+  while (*cursor != '\0' && argc < (int)(sizeof(argv) / sizeof(argv[0]))) {
+    while (*cursor == ' ' || *cursor == '\t') {
+      *cursor = '\0';
+      cursor++;
+    }
+    if (*cursor == '\0') {
+      break;
+    }
+    argv[argc++] = cursor;
+    while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t') {
+      cursor++;
+    }
+  }
+
+  if (argc <= 0 || stat(argv[0], &st) != 0) {
+    rt_kprintf("[ota] FS overlay update pending, but '%s' is missing; run '<ota.elf> fs-recover'\n",
+               argc > 0 ? argv[0] : "");
+    rt_free(cmd_copy);
+    return;
+  }
+
+  rt_kprintf("[ota] FS overlay update pending: running %s\n", CONFIG_OTA_FS_RECOVER_CMD);
+  pid = exec(argv[0], 0, argc, argv);
+  if (pid <= 0) {
+    rt_kprintf("[ota] cannot start %s (%d)\n", argv[0], pid);
+    rt_free(cmd_copy);
+    return;
+  }
+  start = rt_tick_get();
+  for (;;) {
+    rt_bool_t alive;
+    rt_base_t level = rt_hw_interrupt_disable();
+    struct rt_lwp *lwp = lwp_from_pid((pid_t)pid);
+    alive = (lwp != RT_NULL && !lwp->finish) ? RT_TRUE : RT_FALSE;
+    rt_hw_interrupt_enable(level);
+    if (!alive)
+      break;
+    if (rt_tick_get() - start >= rt_tick_from_millisecond(OTA_FS_RECOVER_TIMEOUT_MS)) {
+      rt_kprintf("[ota] %s still running after %u s; continuing boot\n", argv[0],
+                 (unsigned int)(OTA_FS_RECOVER_TIMEOUT_MS / 1000));
+      break;
+    }
+    rt_thread_mdelay(50);
+  }
+  rt_free(cmd_copy);
+}
+#endif /* OTA_FS_RECOVER_HOOK */
+
 int main(void) {
 #ifdef CONFIG_FAST_BOOT_QUIET
   rt_kprintf("SDK: %s, nncase: %s\n", SDK_VERSION_, NNCASE_VERSION_);
@@ -406,6 +540,10 @@ int main(void) {
   writel(0x80000c67, (volatile void *)(uintptr_t)(CMU_BASE_ADDR + 0x0CUL));
   writel(0x800002c2, (volatile void *)(uintptr_t)(CMU_BASE_ADDR + 0x80UL));
 
+#endif
+
+#ifdef OTA_FS_RECOVER_HOOK
+  ota_run_fs_recover_hook();
 #endif
 
   {

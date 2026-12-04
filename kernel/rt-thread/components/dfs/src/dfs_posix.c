@@ -541,6 +541,14 @@ int fcntl(int fildes, int cmd, ...)
         return ret;
     }
 
+    /* Only status flags are implemented by dfs_file_ioctl on behalf of
+     * fcntl. An unknown tagged request must never become a driver ioctl. */
+    if (tagged && cmd != F_GETFL && cmd != F_SETFL)
+    {
+        rt_set_errno(-EINVAL);
+        return -1;
+    }
+
     /* get the fd */
     d = fd_get_ref(fildes);
     if (d)
