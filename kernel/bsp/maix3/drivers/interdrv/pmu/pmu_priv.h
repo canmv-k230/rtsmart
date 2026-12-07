@@ -29,6 +29,9 @@
 
 #define K230_PMU_IRQN                           175U
 
+#define PMU_LOGGER_REGISTER                     0x00
+#define PMU_LOGGER_BOOTED                       0x1U
+
 #define PMU_STATUS                              0x3c
 #define PMU_INT0_TO_CTL_REGISTER                0x40
 #define PMU_INT1_TO_CTL_REGISTER                0x44

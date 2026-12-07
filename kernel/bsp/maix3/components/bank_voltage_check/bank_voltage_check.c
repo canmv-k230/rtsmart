@@ -103,6 +103,24 @@ static inline uint32_t otp_word_from_bytes(const uint8_t word_bytes[4])
         | ((uint32_t)word_bytes[3] << 24);
 }
 
+/*
+ * Pads that are not bonded out on a given package. Their FPIOA msc register
+ * still exists but keeps its reset-default voltage, so scanning them drags the
+ * whole bank into a false "mixed state". The bank layout above is shared by all
+ * packages; only this per-package mask differs, selected by the chip macro from
+ * rtconfig.h. Absent pads per K230_PINOUT (K230 has 64 GPIO, K230D only 50):
+ * GPIO9, GPIO42/43/46/47 and GPIO50..58.
+ */
+#define BANK_PIN_BIT(n) (1ULL << (n))
+static const uint64_t g_pin_absent_mask =
+#ifdef RT_BOARD_CHIP_K230D
+    BANK_PIN_BIT(9) | BANK_PIN_BIT(42) | BANK_PIN_BIT(43) | BANK_PIN_BIT(46) | BANK_PIN_BIT(47)
+    | BANK_PIN_BIT(50) | BANK_PIN_BIT(51) | BANK_PIN_BIT(52) | BANK_PIN_BIT(53) | BANK_PIN_BIT(54)
+    | BANK_PIN_BIT(55) | BANK_PIN_BIT(56) | BANK_PIN_BIT(57) | BANK_PIN_BIT(58);
+#else
+    0ULL;
+#endif
+
 static int get_bank_voltage_group_state(bank_voltage_group_t bank, int* msc_value, int* is_consistent)
 {
     fpioa_iomux_cfg_t cfg;
@@ -114,6 +132,11 @@ static int get_bank_voltage_group_state(bank_voltage_group_t bank, int* msc_valu
     }
 
     for (int pin = g_bank_voltage_descs[bank].first_pin; pin <= g_bank_voltage_descs[bank].last_pin; pin++) {
+        /* Ignore pads that do not physically exist on this package. */
+        if ((g_pin_absent_mask >> pin) & 1ULL) {
+            continue;
+        }
+
         if (drv_fpioa_get_pin_cfg(pin, &cfg.u.value) != 0) {
             LOG_E("get pin %d cfg failed while checking %s", pin, g_bank_voltage_descs[bank].name);
             return -1;

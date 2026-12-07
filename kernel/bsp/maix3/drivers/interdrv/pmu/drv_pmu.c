@@ -406,6 +406,15 @@ static void pmu_capture_wakeup_source(struct pmu_dev *pmu)
     pmu->wakeup_source_count = 0U;
     pmu->wakeup_source_name = RT_NULL;
     pmu->wakeup_source_valid = false;
+
+    if (pmu_readl(pmu, PMU_LOGGER_REGISTER) != PMU_LOGGER_BOOTED) {
+        pmu->wakeup_source_count = 1U;
+        pmu->wakeup_source_name = "POR";
+        pmu->wakeup_source_valid = true;
+        pmu_writel(pmu, PMU_LOGGER_BOOTED, PMU_LOGGER_REGISTER);
+        return;
+    }
+
     status = pmu_readl(pmu, PMU_INT_STATE_REG);
 
     if ((status & (PMU_IRQ_KEY_LONG | PMU_IRQ_KEY_SHUTDOWN)) != 0U) {
