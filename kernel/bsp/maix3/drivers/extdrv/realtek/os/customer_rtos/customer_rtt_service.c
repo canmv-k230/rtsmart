@@ -215,7 +215,13 @@ static void rtt_mutex_put(_mutex* pmutex)
 static void rtt_enter_critical(_lock* plock, _irqL* pirqL)
 {
     /* Without somewhere to save the level there is no way to unwind, so do not
-     * mask at all rather than mask forever. */
+     * mask at all rather than mask forever.  Do not substitute the scheduler
+     * lock either: the only NULL-irqL callers are in libwlan_rtl8733BS_v1_2.a
+     * rtw_promisc.o (libwlan_rtl8189FTV_v1_1.a has none), and two of those
+     * sections call rtw_zmalloc()/rtw_mfree().  A contended heap semaphore
+     * taken with the scheduler locked returns -RT_EINTR without waiting but
+     * leaves the thread queued, so the token handed over on release is never
+     * given back and the heap stays locked for good. */
     if (!pirqL)
         return;
 

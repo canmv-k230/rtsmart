@@ -274,8 +274,12 @@ void wifi_rx_beacon_hdl( char* buf, int buf_len, int flags, void* userdata) {
 
 static void wifi_no_network_hdl(char* buf, int buf_len, int flags, void* userdata)
 {
-  if(join_user_data!=NULL)
- 	 rtw_join_status = JOIN_NO_NETWORKS | JOIN_CONNECTING;
+	/* Check and store under the same lock as wifi_connect()'s exit path, or a
+	 * late event could set JOIN_CONNECTING again after the join has ended. */
+	save_and_cli();
+	if(join_user_data!=NULL)
+		rtw_join_status = JOIN_NO_NETWORKS | JOIN_CONNECTING;
+	restore_flags();
 }
 
 static rtw_bool_t wifi_security_uses_handshake(rtw_security_t security_type)
@@ -307,26 +311,32 @@ static void wifi_connected_hdl( char* buf, int buf_len, int flags, void* userdat
 	}
 #endif /* CONFIG_ENABLE_EAP */
 	
+	save_and_cli();
 	if(join_user_data != NULL){
 		rtw_join_status = JOIN_COMPLETE | JOIN_SECURITY_COMPLETE | JOIN_ASSOCIATED | JOIN_AUTHENTICATED | JOIN_LINK_READY | JOIN_CONNECTING;
 		if(!wifi_security_uses_handshake(join_user_data->network_info.security_type))
 			rtw_up_sema(&join_user_data->join_sema);
 	}
+	restore_flags();
 }
 static void wifi_handshake_done_hdl( char* buf, int buf_len, int flags, void* userdata)
 {
+	save_and_cli();
 	rtw_join_status = JOIN_COMPLETE | JOIN_SECURITY_COMPLETE | JOIN_ASSOCIATED | JOIN_AUTHENTICATED | JOIN_LINK_READY|JOIN_HANDSHAKE_DONE | JOIN_CONNECTING;
 	if(join_user_data != NULL)
 		rtw_up_sema(&join_user_data->join_sema);
+	restore_flags();
 }
 
 static void wifi_disconn_hdl( char* buf, int buf_len, int flags, void* userdata)
 {
 #define REASON_4WAY_HNDSHK_TIMEOUT 15
-	u16 disconn_reason;
+	u16 disconn_reason = 0;
 	/* buf detail: mac addr + disconn_reason, buf_len = ETH_ALEN+2*/
-	disconn_reason =*(u16*)(buf+6);
+	if(buf != NULL && buf_len >= ETH_ALEN + 2)
+		disconn_reason = *(u16*)(buf+6);
 
+	save_and_cli();
 	if(join_user_data != NULL){
 		if(rtw_join_status & JOIN_NO_NETWORKS){
 			error_flag = RTW_NONE_NETWORK;
@@ -362,6 +372,7 @@ static void wifi_disconn_hdl( char* buf, int buf_len, int flags, void* userdata)
 
 	if(join_user_data != NULL)
 		rtw_up_sema(&join_user_data->join_sema);
+	restore_flags();
 	//DBG_INFO("WiFi Disconnect. Error flag is %d.\n", error_flag);
 
 // Need to use sema to make sure wifi_disconn_hdl invoked before setting join_user_data when connecting to another AP
@@ -378,7 +389,9 @@ static rtw_result_t wifi_disconnect_before_join(void)
 
 	if(join_user_data == NULL &&
 	   wifi_is_connected_to_ap() != RTW_SUCCESS){
+		save_and_cli();
 		rtw_join_status &= (JOIN_SIMPLE_CONFIG | JOIN_AIRKISS);
+		restore_flags();
 		return RTW_SUCCESS;
 	}
 
@@ -393,7 +406,9 @@ static rtw_result_t wifi_disconnect_before_join(void)
 		  join_user_data != NULL){
 		if(join_user_data == NULL &&
 		   wifi_is_connected_to_ap() != RTW_SUCCESS){
+			save_and_cli();
 			rtw_join_status &= (JOIN_SIMPLE_CONFIG | JOIN_AIRKISS);
+			restore_flags();
 			break;
 		}
 		if(rtw_get_passing_time_ms(start) >= RTW_DISCONNECT_TIMEOUT){
@@ -422,7 +437,8 @@ int wifi_connect(
 	u8 wep_hex = 0;
 	u8 wep_pwd[14] = {0};
 
-	if(rtw_join_status & (JOIN_ASSOCIATED | JOIN_CONNECTING)){
+	if((rtw_join_status & (JOIN_ASSOCIATED | JOIN_CONNECTING)) ||
+	   wifi_is_connected_to_ap() == RTW_SUCCESS){
 		result = wifi_disconnect_before_join();
 		if(result != RTW_SUCCESS)
 			return result;
@@ -531,8 +547,10 @@ int wifi_connect(
 	}
 #endif
 
+	save_and_cli();
 	rtw_join_status = JOIN_CONNECTING;
 	join_user_data = join_result;
+	restore_flags();
 
 	result = (rtw_result_t)wifi_connect_local(&join_result->network_info);
 
@@ -544,9 +562,6 @@ int wifi_connect(
 #endif
 	if(result != RTW_SUCCESS) {
 		error_flag = RTW_CONNECT_FAIL;
-		if(password_len) {
-			rtw_free(join_result->network_info.password);
-		}
 		goto error;
 	}
 
@@ -559,9 +574,6 @@ int wifi_connect(
 				DBG_INFO("RTW API: Join bss timeout\r\n");
 				if(error_flag == RTW_UNKNOWN)
 					error_flag = RTW_CONNECT_FAIL;
-				if(password_len) {
-					rtw_free(join_result->network_info.password);
-				}
 				result = RTW_TIMEOUT;
 				goto error;
 			} else {
@@ -580,15 +592,9 @@ int wifi_connect(
 			DBG_INFO("RTW API: Join bss timeout\r\n");
 			if(error_flag == RTW_UNKNOWN)
 				error_flag = RTW_CONNECT_FAIL;
-			if(password_len) {
-				rtw_free(join_result->network_info.password);
-			}
 			result = RTW_TIMEOUT;
 			goto error;
 		} else {
-			if(join_result->network_info.password_len) {
-				rtw_free(join_result->network_info.password);
-			}
 			if(wifi_is_connected_to_ap( ) != RTW_SUCCESS) {
 				if(error_flag == RTW_UNKNOWN)
 					error_flag = RTW_CONNECT_FAIL;
@@ -609,15 +615,28 @@ int wifi_connect(
 #endif
 
 error:
-	if(join_semaphore != NULL){		
-		rtw_free_sema( &join_semaphore);
-	}
-	join_user_data = NULL;
-	rtw_free((u8*)join_result);
 	wifi_unreg_event_handler(WIFI_EVENT_CONNECT, wifi_connected_hdl);
 	wifi_unreg_event_handler(WIFI_EVENT_NO_NETWORK,wifi_no_network_hdl);
 	wifi_unreg_event_handler(WIFI_EVENT_FOURWAY_HANDSHAKE_DONE, wifi_handshake_done_hdl);
+	save_and_cli();
+	join_user_data = NULL;
 	rtw_join_status &= ~JOIN_CONNECTING;
+	restore_flags();
+	if(result == RTW_TIMEOUT){
+		/* Abort any in-flight association/handshake so the next join starts clean. */
+		wifi_disconnect();
+		save_and_cli();
+		rtw_join_status &= (JOIN_SIMPLE_CONFIG | JOIN_AIRKISS);
+		restore_flags();
+	}
+	if(join_semaphore != NULL){		
+		rtw_free_sema( &join_semaphore);
+	}
+	if(join_result->network_info.password != NULL){
+		rtw_free(join_result->network_info.password);
+		join_result->network_info.password = NULL;
+	}
+	rtw_free((u8*)join_result);
 	return result;
 }
 
@@ -637,7 +656,8 @@ int wifi_connect_bssid(
     u8 wep_hex = 0;
 	u8 wep_pwd[14] = {0};
 	
-	if(rtw_join_status & (JOIN_ASSOCIATED | JOIN_CONNECTING)){
+	if((rtw_join_status & (JOIN_ASSOCIATED | JOIN_CONNECTING)) ||
+	   wifi_is_connected_to_ap() == RTW_SUCCESS){
 		result = wifi_disconnect_before_join();
 		if(result != RTW_SUCCESS)
 			return result;
@@ -742,14 +762,13 @@ int wifi_connect_bssid(
 	wifi_reg_event_handler(WIFI_EVENT_DISCONNECT, wifi_disconn_hdl, NULL);
 	wifi_reg_event_handler(WIFI_EVENT_FOURWAY_HANDSHAKE_DONE, wifi_handshake_done_hdl, NULL);
 
+	save_and_cli();
 	rtw_join_status = JOIN_CONNECTING;
 	join_user_data = join_result;
+	restore_flags();
 	result = (rtw_result_t)wifi_connect_bssid_local(&join_result->network_info);
 	if(result != RTW_SUCCESS) {
 		error_flag = RTW_CONNECT_FAIL;
-		if(password_len) {
-			rtw_free(join_result->network_info.password);
-		}
 		goto error;
 	}
 
@@ -758,15 +777,9 @@ int wifi_connect_bssid(
 			DBG_INFO("RTW API: Join bss timeout\r\n");
 			if(error_flag == RTW_UNKNOWN)
 				error_flag = RTW_CONNECT_FAIL;
-			if(password_len) {
-				rtw_free(join_result->network_info.password);
-			}
 			result = RTW_TIMEOUT;
 			goto error;
 		} else {
-			if(join_result->network_info.password_len) {
-				rtw_free(join_result->network_info.password);
-			}
 			if( wifi_is_connected_to_ap( ) != RTW_SUCCESS) {
 				if(error_flag == RTW_UNKNOWN)
 					error_flag = RTW_CONNECT_FAIL;
@@ -788,15 +801,28 @@ int wifi_connect_bssid(
 #endif
 
 error:
-	if(join_semaphore != NULL){
-		rtw_free_sema( &join_semaphore);
-	}
-	join_user_data = NULL;
-	rtw_free((u8*)join_result);
 	wifi_unreg_event_handler(WIFI_EVENT_CONNECT, wifi_connected_hdl);
 	wifi_unreg_event_handler(WIFI_EVENT_NO_NETWORK,wifi_no_network_hdl);
 	wifi_unreg_event_handler(WIFI_EVENT_FOURWAY_HANDSHAKE_DONE, wifi_handshake_done_hdl);
+	save_and_cli();
+	join_user_data = NULL;
 	rtw_join_status &= ~JOIN_CONNECTING;
+	restore_flags();
+	if(result == RTW_TIMEOUT){
+		/* Abort any in-flight association/handshake so the next join starts clean. */
+		wifi_disconnect();
+		save_and_cli();
+		rtw_join_status &= (JOIN_SIMPLE_CONFIG | JOIN_AIRKISS);
+		restore_flags();
+	}
+	if(join_semaphore != NULL){
+		rtw_free_sema( &join_semaphore);
+	}
+	if(join_result->network_info.password != NULL){
+		rtw_free(join_result->network_info.password);
+		join_result->network_info.password = NULL;
+	}
+	rtw_free((u8*)join_result);
 	return result;
 }
 

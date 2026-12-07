@@ -6,6 +6,15 @@
 #include "card.h"
 #include "wifi_io.h"
 
+/* Realtek headers use DBG_INFO(...) as a vendor logger. Keep that macro
+ * separate while rtdbg.h defines RT-Thread's numeric log-level constants. */
+#pragma push_macro("DBG_INFO")
+#undef DBG_INFO
+#define DBG_TAG "realtek.sdio"
+#define DBG_LVL 2
+#include <rtdbg.h>
+#pragma pop_macro("DBG_INFO")
+
 #define ADDR_MASK 0x10000
 #define LOCAL_ADDR_MASK 0x00000
 
@@ -123,6 +132,31 @@ static void rtt_sdio_writel(struct sdio_func* func, unsigned int b, unsigned int
     int ret = sdio_io_rw_extended_block(rtt_sdio_func, 1, addr, 1, (rt_uint8_t*)&b, sizeof(unsigned int));
     if (err_ret)
         *err_ret = ret;
+#if defined(REALTEK_SDIO_RTL8189FTV)
+    /* _phy_iq_calibrate_8188f() finishes by restoring BB 0x0E34 = 0x01008C00
+     * after ADDA/MAC/BB reload.  RX IQK in libwlan_rtl8189FTV_v1_1.a can leave
+     * RF 0xDF[11]=1 (PA/PAD debug override, pinning RF 0x56=0x51000 and
+     * collapsing TX power).  Restore rtl8189FS_linux SDIO RF 0xDF=0x00140 and
+     * RF 0x1B=0x00C6C (RC corner) right after every IQK (boot or thermal). */
+    /* The trigger value is the last write of _phy_iq_calibrate_8188f() and
+     * occurs nowhere else in the library; the BB init table programs 0x0E34
+     * to 0x10008C1F, so initialization does not match.  If the library is
+     * replaced, recheck both facts, otherwise this fix silently stops. */
+    if (ret == 0 && addr == (ADDR_MASK | 0x0E34U) && b == 0x01008C00U) {
+        unsigned int rf_df = (0xDFU << 20) | 0x00140U;
+        unsigned int rf_1b = (0x1BU << 20) | 0x00C6CU;
+        int rf_ret;
+
+        rf_ret = sdio_io_rw_extended_block(rtt_sdio_func, 1, ADDR_MASK | 0x0840U,
+                                           1, (rt_uint8_t*)&rf_df, sizeof(rf_df));
+        if (rf_ret != 0)
+            LOG_W("post-IQK RF 0xDF restore failed: %d", rf_ret);
+        rf_ret = sdio_io_rw_extended_block(rtt_sdio_func, 1, ADDR_MASK | 0x0840U,
+                                           1, (rt_uint8_t*)&rf_1b, sizeof(rf_1b));
+        if (rf_ret != 0)
+            LOG_W("post-IQK RF 0x1B restore failed: %d", rf_ret);
+    }
+#endif
 }
 
 static int rtt_sdio_memcpy_fromio(struct sdio_func* func, void* dst, unsigned int addr, int count)

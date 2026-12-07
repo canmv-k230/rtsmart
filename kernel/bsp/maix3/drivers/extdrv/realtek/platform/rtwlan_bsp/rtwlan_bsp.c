@@ -24,6 +24,12 @@
 static rt_int32_t realtek_probe(struct rt_mmcsd_card* card);
 static rt_err_t wlan_get_mac(struct rt_wlan_device* wlan, rt_uint8_t mac[]);
 static void wlan_log_tx_power(const char* ifname);
+static void realtek_apply_country(void);
+static void realtek_restore_sta_settings(const char* model_name);
+static const char* realtek_model_name(void);
+
+/* Reported when the library cannot read the signal strength. */
+#define REALTEK_RSSI_UNKNOWN (-100)
 
 /* Settle time between stopping and restarting the chip when its efuse autoload
  * has to be retried. */
@@ -43,7 +49,186 @@ static void wlan_log_tx_power(const char* ifname);
 #endif
 
 #if defined(REALTEK_SDIO_RTL8189FTV)
-#define RTL8189FTV_EFUSE_MAP_ID 0x8129U
+#define RTL8189FTV_EFUSE_MAP_ID                 0x8129U
+#define RTL8189FTV_EFUSE_THERMAL_METER_ADDR     0xBAU
+#define RTL8189FTV_EFUSE_TX_PWR_CAL_RATE_ADDR   0xC8U
+#define RTL8189FTV_EFUSE_DEFAULT_THERMAL_METER  0x18U
+#define RTL8189FTV_PPG_BB_GAIN_2G_TXA_OFFSET    0x00EEU
+#define RTL8189FTV_PPG_THERMAL_OFFSET           0x00EFU
+#define RTL8189FTV_THERMAL_K_MEAN_OFFSET        5
+#define RTL8189FTV_RF_REG_RC_CORNER             0x1BU
+#define RTL8189FTV_RF_REG_TX_GAIN_OFFSET        0x55U
+#define RTL8189FTV_RF_TX_GAIN_OFFSET_MASK       0x0FC000U
+#define RTL8189FTV_RF_REG_TXPA_GAIN             0x56U
+#define RTL8189FTV_RF_REG_DEBUG                 0xDFU
+#define RTL8189FTV_RF_DEBUG_RC_CORNER_VAL       0x00140U
+#define RTL8189FTV_RF_RC_CORNER_SDIO_VAL        0x00C6CU
+/* Private layout of libwlan_rtl8189FTV_v1_1.a.  Recheck all of these if the
+ * library is replaced:
+ *  - rltk_wlan_info[0].dev -> ((void **)dev)[2] -> *priv is the adapter; the
+ *    library's own rltk_wlan_map_read() walks the same chain.
+ *  - Hal_EfuseParseThermalMeter_8188F() loads HalData from adapter + 0x2338
+ *    and stores the eFuse 0xBA thermal meter at HalData + 70.
+ *  - platform/sdio/wifi_io.c matches the final BB 0x0E34 write of
+ *    _phy_iq_calibrate_8188f().
+ * realtek_apply_kfree_trim() checks the thermal byte before writing it and
+ * skips the write, with a warning, if the layout no longer matches. */
+#define RTL8189FTV_ADAPTER_HAL_DATA_OFFSET      0x2338U
+#define RTL8189FTV_HAL_DATA_THERMAL_OFFSET      70U
+
+extern unsigned char rltk_wlan_info[];
+extern void Efuse_PowerSwitch(void *pAdapter, uint8_t bWrite, uint8_t PwrState);
+extern uint8_t efuse_OneByteRead(void *pAdapter, uint16_t addr, uint8_t *data,
+                                 uint8_t bPseudoTest);
+extern uint32_t rtw_hal_read_rfreg(void *pAdapter, uint32_t eRFPath,
+                                   uint32_t RegAddr, uint32_t BitMask);
+extern void rtw_hal_write_rfreg(void *pAdapter, uint32_t eRFPath,
+                                uint32_t RegAddr, uint32_t BitMask,
+                                uint32_t Data);
+
+static void *realtek_get_wlan0_adapter(void)
+{
+    void *dev;
+    void *priv;
+
+    if (!rltk_wlan_running(0))
+        return NULL;
+
+    dev = *(void * const *)rltk_wlan_info;
+    if (dev == NULL)
+        return NULL;
+    priv = ((void * const *)dev)[2];
+    if (priv == NULL)
+        return NULL;
+    return *(void * const *)priv;
+}
+
+/* libwlan_rtl8189FTV_v1_1.a was compiled without CONFIG_RF_POWER_TRIM, so it
+ * skips physical eFuse 0xEE/0xEF KFree calibration and leaves RF 0x55[19:14]
+ * untrimmed.  Mirror rtl8189FS_linux Hal_EfuseParseKFreeData_8188F() and
+ * rtw_rf_set_tx_gain_offset() here after every wifi_on(). */
+static void realtek_apply_kfree_trim(const char *model_name)
+{
+    void *padapter;
+    uint8_t pg_pwrtrim = 0xFF;
+    uint8_t pg_therm = 0xFF;
+    uint8_t map[RTL8189FTV_EFUSE_TX_PWR_CAL_RATE_ADDR + 1];
+
+    padapter = realtek_get_wlan0_adapter();
+    if (padapter == NULL) {
+        LOG_W("%s KFree: wlan0 adapter unavailable", model_name);
+        return;
+    }
+
+    Efuse_PowerSwitch(padapter, 0, 1);
+    efuse_OneByteRead(padapter, RTL8189FTV_PPG_BB_GAIN_2G_TXA_OFFSET,
+                      &pg_pwrtrim, 0);
+    efuse_OneByteRead(padapter, RTL8189FTV_PPG_THERMAL_OFFSET, &pg_therm, 0);
+    Efuse_PowerSwitch(padapter, 0, 0);
+
+    if (pg_pwrtrim != 0xFF) {
+        uint8_t raw = pg_pwrtrim & 0x0FU;
+        int8_t bb_gain;
+        uint32_t write_val;
+        uint32_t rf55_before;
+        uint32_t rf55_after;
+
+        if (raw == 0x0FU)
+            bb_gain = 0;
+        else if (raw & 0x01U)
+            bb_gain = (int8_t)(raw >> 1);
+        else
+            bb_gain = (int8_t)(-(int)(raw >> 1));
+
+        write_val = (uint32_t)(bb_gain < 0 ? -bb_gain : bb_gain) |
+                    (bb_gain > 0 ? (1U << 5) : 0U);
+        rf55_before = rtw_hal_read_rfreg(padapter, 0,
+                                         RTL8189FTV_RF_REG_TX_GAIN_OFFSET,
+                                         0xFFFFFFFFU);
+        rtw_hal_write_rfreg(padapter, 0, RTL8189FTV_RF_REG_TX_GAIN_OFFSET,
+                            RTL8189FTV_RF_TX_GAIN_OFFSET_MASK, write_val);
+        rf55_after = rtw_hal_read_rfreg(padapter, 0,
+                                        RTL8189FTV_RF_REG_TX_GAIN_OFFSET,
+                                        0xFFFFFFFFU);
+        LOG_I("%s KFree RF 0x55: 0x%05x -> 0x%05x (0xEE=0x%02x, bb_gain=%d)",
+              model_name, (unsigned int)rf55_before, (unsigned int)rf55_after,
+              pg_pwrtrim, (int)bb_gain);
+    }
+
+    {
+        uint32_t rfdf_before = rtw_hal_read_rfreg(padapter, 0,
+                                                  RTL8189FTV_RF_REG_DEBUG,
+                                                  0xFFFFFFFFU);
+        uint32_t rf56_before = rtw_hal_read_rfreg(padapter, 0,
+                                                  RTL8189FTV_RF_REG_TXPA_GAIN,
+                                                  0xFFFFFFFFU);
+        uint32_t rf56_after;
+
+        /* Match rtl8189FS_linux PHY_RF6052SetBandwidth8188F() (SDIO): ensure
+         * RF 0xDF[11] (PA/PAD debug override) is cleared and apply SDIO RC
+         * corner calibration (RF 0xDF=0x00140, RF 0x1B=0x00C6C). */
+        rtw_hal_write_rfreg(padapter, 0, RTL8189FTV_RF_REG_DEBUG,
+                            0xFFFFFU, RTL8189FTV_RF_DEBUG_RC_CORNER_VAL);
+        rtw_hal_write_rfreg(padapter, 0, RTL8189FTV_RF_REG_RC_CORNER,
+                            0xFFFFFU, RTL8189FTV_RF_RC_CORNER_SDIO_VAL);
+        rf56_after = rtw_hal_read_rfreg(padapter, 0,
+                                        RTL8189FTV_RF_REG_TXPA_GAIN,
+                                        0xFFFFFFFFU);
+        LOG_I("%s RF init: 0xDF=0x%05x->0x%05x, 0x56=0x%05x->0x%05x",
+              model_name, (unsigned int)rfdf_before,
+              (unsigned int)RTL8189FTV_RF_DEBUG_RC_CORNER_VAL,
+              (unsigned int)rf56_before, (unsigned int)rf56_after);
+    }
+
+    if (pg_therm != 0xFF &&
+        rltk_wlan_map_read(map, sizeof(map)) == 0 &&
+        ((map[RTL8189FTV_EFUSE_TX_PWR_CAL_RATE_ADDR] >> 5) & 0x01U)) {
+        uint8_t raw = pg_therm & 0x1FU;
+        int8_t therm_off;
+        uint8_t base_therm = map[RTL8189FTV_EFUSE_THERMAL_METER_ADDR];
+        uint8_t *hal_data = *(uint8_t * const *)((uint8_t *)padapter +
+                                                 RTL8189FTV_ADAPTER_HAL_DATA_OFFSET);
+
+        if (raw == 0x1FU)
+            therm_off = 0;
+        else if (raw & 0x01U)
+            therm_off = (int8_t)(raw >> 1);
+        else
+            therm_off = (int8_t)(-(int)(raw >> 1));
+        therm_off -= RTL8189FTV_THERMAL_K_MEAN_OFFSET;
+
+        if (base_therm == 0xFF)
+            base_therm = RTL8189FTV_EFUSE_DEFAULT_THERMAL_METER;
+        if (hal_data == NULL) {
+            LOG_W("%s KFree thermal skipped: HalData unavailable", model_name);
+        } else {
+            static uint8_t last_trimmed;
+            uint8_t cur = hal_data[RTL8189FTV_HAL_DATA_THERMAL_OFFSET];
+            int trimmed = (int)base_therm - (int)therm_off;
+            if (trimmed < 1)
+                trimmed = 1;
+            else if (trimmed > 0x3F)
+                trimmed = 0x3F;
+
+            /* The library stores the eFuse value here, or the default when it
+             * is blank; a previous trim may have replaced it if the library did
+             * not parse the eFuse again.  Anything else means the hard-coded
+             * offsets no longer fit the linked library, so do not write. */
+            if (cur != base_therm && (last_trimmed == 0 || cur != last_trimmed)) {
+                LOG_W("%s KFree thermal skipped: HalData+%u is %u, expected %u; "
+                      "adapter layout does not match the library",
+                      model_name, RTL8189FTV_HAL_DATA_THERMAL_OFFSET,
+                      (unsigned int)cur, (unsigned int)base_therm);
+            } else {
+                hal_data[RTL8189FTV_HAL_DATA_THERMAL_OFFSET] = (uint8_t)trimmed;
+                last_trimmed = (uint8_t)trimmed;
+                LOG_I("%s KFree thermal: %u -> %u (0xEF=0x%02x, offset=%d)",
+                      model_name, base_therm, (unsigned int)trimmed,
+                      pg_therm, (int)therm_off);
+            }
+        }
+    }
+}
 #endif
 
 /* Full fallback address embedded in the RTL8733BS vendor library.  The shared
@@ -58,6 +243,7 @@ struct rt_sdio_function* rtt_sdio_func;
 static struct rt_wlan_device wlan_sta, wlan_ap;
 static rt_bool_t wlan_sta_registered;
 static rt_bool_t wlan_ap_registered;
+static volatile rt_bool_t wlan_sta_joining;
 
 void Set_WLAN_Power_On(void)
 {
@@ -148,7 +334,11 @@ INIT_COMPONENT_EXPORT(realtek_init);
 void wlan_event_indication(rtw_event_indicate_t event, char* buf, int buf_len)
 {
     if (event == WIFI_EVENT_DISCONNECT) {
-        rt_wlan_dev_indicate_event_handle(&wlan_sta, RT_WLAN_DEV_EVT_DISCONNECT, NULL);
+        /* Suppress firmware disconnect notifications generated while
+         * wlan_join() is still attempting or retrying association; wlan_join()
+         * reports CONNECT or CONNECT_FAIL when it completes. */
+        if (!wlan_sta_joining)
+            rt_wlan_dev_indicate_event_handle(&wlan_sta, RT_WLAN_DEV_EVT_DISCONNECT, NULL);
     } else if (event == WIFI_EVENT_STA_ASSOC || event == WIFI_EVENT_STA_DISASSOC) {
         struct rt_wlan_buff buff;
         struct rt_wlan_info wlan_info;
@@ -286,11 +476,13 @@ static rt_err_t wlan_join(struct rt_wlan_device* wlan, struct rt_sta_info* sta_i
             ret = -RT_EIO;
             goto out;
         }
+        realtek_restore_sta_settings(realtek_model_name());
     }
 
     /* The vendor BSSID join ABI embeds a 32-bit pointer in ioctl payload data
      * and is not safe on K230's RV64 build. Use the firmware's established
      * SSID association path for both Realtek variants. */
+    wlan_sta_joining = RT_TRUE;
     ret = wifi_connect(sta_info->ssid.val, sta_info->security, sta_info->key.val,
         sta_info->ssid.len, sta_info->key.len, 0, NULL);
     reason = wifi_get_last_error();
@@ -315,6 +507,15 @@ static rt_err_t wlan_join(struct rt_wlan_device* wlan, struct rt_sta_info* sta_i
 out:
     rt_wlan_dev_indicate_event_handle(&wlan_sta, ret ? RT_WLAN_DEV_EVT_CONNECT_FAIL :
         RT_WLAN_DEV_EVT_CONNECT, NULL);
+    /* Stop suppressing only after CONNECT is reported, so a later disconnect
+     * cannot reach the manager ahead of it.  One that arrived after
+     * wifi_connect() confirmed the link was swallowed, so check again. */
+    wlan_sta_joining = RT_FALSE;
+    if (ret == RTW_SUCCESS && wifi_is_connected_to_ap() != RTW_SUCCESS) {
+        LOG_W("link lost while join %.*s was completing",
+              sta_info->ssid.len, sta_info->ssid.val);
+        rt_wlan_dev_indicate_event_handle(&wlan_sta, RT_WLAN_DEV_EVT_DISCONNECT, NULL);
+    }
 
     return ret == RTW_SUCCESS ? RT_EOK : -RT_ERROR;
 }
@@ -368,7 +569,7 @@ static rt_err_t wlan_disconnect(struct rt_wlan_device* wlan)
 
     /* wlan_event_indication() forwards the firmware's disconnect event.  Do
      * not complete the RT-Thread request before that teardown has finished. */
-    return wifi_disconnect();
+    return wifi_disconnect() < 0 ? -RT_EIO : RT_EOK;
 }
 
 static rt_err_t wlan_ap_stop(struct rt_wlan_device* wlan)
@@ -403,9 +604,13 @@ static rt_err_t wlan_scan_stop(struct rt_wlan_device* wlan)
 
 static int wlan_get_rssi(struct rt_wlan_device* wlan)
 {
-    int32_t rssi;
+    int32_t rssi = 0;
 
-    wifi_get_rssi(&rssi);
+    (void)wlan;
+    /* 0 dBm would read as a perfect signal; report the noise floor instead,
+     * matching the default of the userspace netmgmt HAL. */
+    if (wifi_get_rssi(&rssi) != RTW_SUCCESS)
+        return REALTEK_RSSI_UNKNOWN;
 
     return rssi;
 }
@@ -727,6 +932,33 @@ static void realtek_apply_country(void)
         LOG_I("country %s applied", country_code);
 }
 
+static const char* realtek_model_name(void)
+{
+    if (wifi_sdio_func == NULL)
+        return "realtek";
+    return PRODUCT_RTL8189FTV == wifi_sdio_func->device ?
+           "rtl8189ftv" : "rtl8733bs";
+}
+
+static void realtek_restore_sta_settings(const char* model_name)
+{
+#if defined(REALTEK_SDIO_RTL8189FTV)
+    realtek_apply_kfree_trim(model_name);
+#endif
+    realtek_apply_country();
+
+    /* Start with power save off (or restore the user-selected level after a
+     * STA restart): the library dozes between beacons otherwise, which costs
+     * far more throughput than it saves here. */
+    if (wlan_powersave_level > 0) {
+        if (wifi_enable_powersave() < 0)
+            LOG_W("%s could not enable power save", model_name);
+    } else {
+        if (wifi_disable_powersave() < 0)
+            LOG_W("%s could not disable power save", model_name);
+    }
+}
+
 static rt_int32_t realtek_probe(struct rt_mmcsd_card* card)
 {
     const char *model_name;
@@ -766,8 +998,7 @@ static rt_int32_t realtek_probe(struct rt_mmcsd_card* card)
     wifi_sdio_func->vendor = rtt_sdio_func->manufacturer;
     wifi_sdio_func->device = rtt_sdio_func->product;
     wifi_sdio_func->num_info = 0;
-    model_name = PRODUCT_RTL8189FTV == wifi_sdio_func->device ?
-                 "rtl8189ftv" : "rtl8733bs";
+    model_name = realtek_model_name();
 
     if (wifi_on(RTW_MODE_STA) < 0) {
         LOG_E("%s initialization failed", model_name);
@@ -781,13 +1012,7 @@ static rt_int32_t realtek_probe(struct rt_mmcsd_card* card)
     if (ret != RT_EOK)
         goto fail_wifi;
 
-    realtek_apply_country();
-
-    /* Start with power save off: the library dozes between beacons otherwise,
-     * which costs far more throughput than it saves here.  Applications can ask
-     * for it back through rt_wlan_set_powersave(). */
-    if (wifi_disable_powersave() < 0)
-        LOG_W("%s could not disable power save", model_name);
+    realtek_restore_sta_settings(model_name);
 
     ret = rt_wlan_dev_register_auto(&wlan_sta, model_name, RT_WLAN_STATION,
                                     RT_WLAN_TRANSPORT_SDIO, &ops, NULL);
