@@ -571,13 +571,6 @@ rt_err_t kd_pin_attach_irq(rt_base_t pin, rt_uint32_t mode, void (*hdr)(void* ar
         LOG_E("IRQ handler cannot be NULL for pin %d", pin);
         return -RT_EINVAL;
     }
-#ifdef RT_USING_MPP
-    extern void vicap_gpio_irq_process(void* irq_info);
-    if (hdr == vicap_gpio_irq_process) {
-        LOG_I("reg vicap_gpio_irq_process\n");
-    }
-#endif
-
     if (mode != GPIO_PE_RISING && mode != GPIO_PE_FALLING && mode != GPIO_PE_BOTH && mode != GPIO_PE_HIGH
         && mode != GPIO_PE_LOW) {
         LOG_E("Unsupported IRQ mode %d for pin %d", mode, pin);

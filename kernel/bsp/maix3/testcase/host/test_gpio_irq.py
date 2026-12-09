@@ -47,6 +47,8 @@ PRELUDE = r'''
 #include <time.h>
 #include <unistd.h>
 #define RT_USING_SMP
+/* MPP-enabled GPIO must link without a VICAP callback symbol. */
+#define RT_USING_MPP
 #define RT_CPUS_NR 2
 #define RT_EOK 0
 #define RT_ERROR 1
@@ -70,7 +72,7 @@ PRELUDE = r'''
 #define rt_memset memset
 #define rt_snprintf snprintf
 #define LOG_E(...) ((void)0)
-#define LOG_I(...) ((void)0)
+#define LOG_I(...) ((void)fprintf(stderr, __VA_ARGS__))
 #define SI_SIGIO 1
 typedef long rt_base_t;
 typedef unsigned long rt_size_t;
@@ -158,7 +160,6 @@ static void lwp_kill_ext(int pid, int signo, siginfo_t *info) {
     if (block_signal) pause_at_gate();
     atomic_fetch_add(&signals, 1);
 }
-void vicap_gpio_irq_process(void *arg) { (void)arg; }
 '''
 
 STUBS = r'''
