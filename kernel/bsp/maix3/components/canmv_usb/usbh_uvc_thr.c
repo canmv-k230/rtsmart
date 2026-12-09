@@ -81,6 +81,7 @@ struct uvc_buffer {
     struct rt_list_node stream;
     struct rt_list_node irq;
     bool driver_use;
+    uint64_t capture_pts_us;
     uint64_t frame_copy_ns;
     uint64_t frame_copy_bytes;
     uint32_t frame_copy_count;
@@ -861,6 +862,7 @@ static void uvc_decode_iso(struct usbh_urb *urb, struct uvc_buffer *uvc_buf, str
 
                     level = rt_hw_interrupt_disable();
 
+                    uvc_buf->capture_pts_us = cpu_ticks_us();
                     rt_list_remove(&uvc_buf->irq);
 
                     rt_hw_interrupt_enable(level);
@@ -971,6 +973,7 @@ check:
 #endif
                     level = rt_hw_interrupt_disable();
 
+                    uvc_buf->capture_pts_us = cpu_ticks_us();
                     rt_list_remove(&uvc_buf->irq);
 
                     rt_hw_interrupt_enable(level);
@@ -2254,13 +2257,15 @@ release:
 
             dq_buf->v_info.mod_id = K_ID_VO;
             dq_buf->v_info.pool_id = uvc_buf->pool_id;
+            /* MPP k_video_frame.pts is in us; v_stream.pts is in ms. */
+            dq_buf->v_info.v_frame.pts = uvc_buf->capture_pts_us;
         } else if (video->current_format_type == USBH_VIDEO_FORMAT_MJPEG) {
             dq_buf->v_stream.len = uvc_buf->buf.bytesused;
             dq_buf->v_stream.phy_addr = uvc_buf->phys_addr;
             /* todo */
             dq_buf->v_stream.end_of_stream = 0;
 
-            dq_buf->v_stream.pts = cpu_ticks_us();
+            dq_buf->v_stream.pts = uvc_buf->capture_pts_us / 1000;
         } else {
             USB_LOG_ERR("Unsupport format %s %d\n", __func__, __LINE__);
         }

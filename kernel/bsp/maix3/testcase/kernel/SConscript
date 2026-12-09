@@ -62,6 +62,9 @@ if GetDepend(['UTEST_WDT_TC']):
 if GetDepend(['UTEST_TS_TC']):
     src += ['ts_tc.c']
 
+if GetDepend(['UTEST_STC_TC']):
+    src += ['stc_tc.c']
+
 if GetDepend(['UTEST_PWM_TC']):
     src += ['pwm_tc.c']
 

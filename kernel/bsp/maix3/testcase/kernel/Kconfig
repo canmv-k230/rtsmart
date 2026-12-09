@@ -82,6 +82,15 @@ menuconfig ENABLE_K230_UTEST
             bool "TS test"
             default n
 
+        config UTEST_STC_TC
+            bool "STC hardware test"
+            default n
+            depends on !RT_USING_MPP
+            help
+                Exercise the STC counters on an idle test board. This resets
+                live counts but restores the counter configuration. Run
+                utest_run testcases.kernel.stc_tc from the msh console.
+
         config UTEST_PWM_TC
             bool "PWM test"
             default n
