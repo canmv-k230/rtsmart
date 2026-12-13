@@ -558,7 +558,7 @@ int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
     const struct pdm_array_info *info = &pa->info;
     rt_uint32_t all = info->mics == 32 ? 0xffffffffu : 0xffffu;
     rt_uint32_t code, mask, word, wire_word, depth = info->fifo_depth;
-    rt_uint32_t watermark, wait_frames, wire_bytes, frame_bytes, channels;
+    rt_uint32_t watermark, margin, wait_frames, wire_bytes, frame_bytes, channels;
     rt_uint64_t wait, fill;
     rt_size_t ring_frames;
     rt_uint8_t *ring, *burst;
@@ -579,23 +579,31 @@ int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
     wire_word = formats[params->format].wire_bytes;
     wire_bytes = PA_FRAME_HEADER + wire_word * channels + PA_FRAME_CRC;
 
-    /* With FIFO_IRQ, the FPGA pulses at the watermark (default half the
-     * FIFO). In case an edge is missed, the thread also wakes halfway
-     * between the watermark and a full FIFO: late enough not to beat the
-     * pulse, early enough to drain before the FIFO overflows. The wait is
-     * rounded up to whole ticks, and a sleep of n ticks lasts n - 1 to n, so
-     * it ends between the watermark's fill time and the full FIFO's unless
-     * the watermark is within two ticks' worth of frames of the depth (96
-     * frames at 48 kHz). Such a wait is cut to the whole ticks an empty FIFO
-     * takes to fill: it may then beat the pulse, but from a drained FIFO it
-     * does not let the FIFO overflow. Without FIFO_IRQ, poll four times per
-     * fill, rounding down. */
+    /* With FIFO_IRQ, the FPGA pulses at the watermark. The default is
+     * half the FIFO, lowered where that leaves less than two ticks'
+     * worth of frames above it (GW1N-4D's 128 frames at 48 kHz: 32, not
+     * 64), so the thread has at least two ticks to drain after the
+     * pulse. A FIFO that holds no more than two ticks keeps half. In
+     * case an edge is missed, the thread also wakes halfway between the
+     * watermark and a full FIFO: late enough not to beat the pulse,
+     * early enough to drain before the FIFO overflows. The wait is
+     * rounded up to whole ticks, and a sleep of n ticks lasts n - 1 to
+     * n, so it ends between the watermark's fill time and the full
+     * FIFO's unless the watermark is within two ticks' worth of frames
+     * of the depth (96 frames at 48 kHz). Such a wait is cut to the
+     * whole ticks an empty FIFO takes to fill: it may then beat the
+     * pulse, but from a drained FIFO it does not let the FIFO overflow.
+     * Without FIFO_IRQ, poll four times per fill, rounding down. */
     if (pa->irq_pin < 0)
         watermark = 0;
     else if (params->watermark)
         watermark = params->watermark;
-    else
+    else {
+        margin = (rt_uint32_t)(2ull * params->rate / RT_TICK_PER_SECOND);
         watermark = depth / 2 ? depth / 2 : 1;
+        if (depth - watermark < margin && depth > margin)
+            watermark = depth - margin;
+    }
     pa->rearm_level = watermark ? (watermark + 1) / 2 : RT_UINT32_MAX;
     wait_frames = watermark ? (watermark + depth) / 2 : depth / 4;
     wait = (rt_uint64_t)wait_frames * RT_TICK_PER_SECOND;
