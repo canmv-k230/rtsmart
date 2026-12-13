@@ -110,7 +110,7 @@ rt_err_t kd_pin_read(rt_base_t pin);
 /* gpio output or input */
 uint32_t kd_pin_get_ddr(rt_base_t pin);
 /* set output or input */
-void kd_pin_set_dr(rt_base_t pin, int value);
+void kd_pin_set_ddr(rt_base_t pin, int value);
 
 /* get gpio input value */
 uint32_t kd_pin_get_dr(rt_base_t pin);
