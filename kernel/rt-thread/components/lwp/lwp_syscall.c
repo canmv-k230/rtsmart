@@ -1357,11 +1357,15 @@ int sys_nanosleep(const struct timespec *rqtp, struct timespec *rmtp)
 
     lwp_get_from_user(&rqtp_k, (void *)rqtp, sizeof rqtp_k);
     ret = nanosleep(&rqtp_k, &rmtp_k);
-    if ((ret != -1 || rt_get_errno() == EINTR) && rmtp && lwp_user_accessable((void *)rmtp, sizeof *rmtp))
+    /* Only an interrupted sleep sets rmtp_k: otherwise it is uninitialized
+     * kernel stack, and rmtp is left alone. As on Linux, an rmtp that
+     * cannot take it fails the call with EFAULT instead of EINTR. */
+    if (ret == -1 && rt_get_errno() == EINTR)
     {
-        lwp_put_to_user(rmtp, (void *)&rmtp_k, sizeof rmtp_k);
-        if(ret != 0)
-            return -EINTR;
+        if (rmtp && (!lwp_user_accessable((void *)rmtp, sizeof *rmtp) ||
+                     lwp_put_to_user(rmtp, (void *)&rmtp_k, sizeof rmtp_k) != sizeof rmtp_k))
+            return -EFAULT;
+        return -EINTR;
     }
 #else
     if (rmtp)
@@ -5101,11 +5105,17 @@ int sys_clock_nanosleep(clockid_t clk, int flags, const struct timespec *rqtp, s
 
     lwp_get_from_user(&rqtp_k, (void *)rqtp, sizeof rqtp_k);
     ret = clock_nanosleep(clk, flags, &rqtp_k, &rmtp_k);
-    if ((ret != -1 || rt_get_errno() == EINTR) && rmtp && lwp_user_accessable((void *)rmtp, sizeof *rmtp))
+    /* Only an interrupted relative sleep sets rmtp_k: otherwise it is
+     * uninitialized kernel stack, and rmtp is left alone. As on Linux, an
+     * rmtp that cannot take it fails the call with EFAULT instead of EINTR;
+     * an absolute sleep ignores rmtp. */
+    if (ret == -1 && rt_get_errno() == EINTR)
     {
-        lwp_put_to_user(rmtp, (void *)&rmtp_k, sizeof rmtp_k);
-        if(ret != 0)
-            return -EINTR;
+        if (!(flags & TIMER_ABSTIME) && rmtp &&
+            (!lwp_user_accessable((void *)rmtp, sizeof *rmtp) ||
+             lwp_put_to_user(rmtp, (void *)&rmtp_k, sizeof rmtp_k) != sizeof rmtp_k))
+            return -EFAULT;
+        return -EINTR;
     }
 #else
     if (rmtp)

@@ -560,10 +560,14 @@ rt_err_t rt_thread_sleep(rt_tick_t tick)
         rt_timer_control(&(thread->thread_timer), RT_TIMER_CTRL_SET_TIME, &tick);
         rt_timer_start(&(thread->thread_timer));
 
+        /* Assume a signal until the timer says otherwise, before interrupts
+         * are back on: a tick already due fires the timer as soon as they
+         * are, and its -RT_ETIMEOUT must not be overwritten. */
+        thread->error = -RT_EINTR;
+
         /* enable interrupt */
         rt_hw_interrupt_enable(temp);
-        
-        thread->error = -RT_EINTR;
+
         rt_schedule();
 
         /* clear error number of this thread to RT_EOK */
