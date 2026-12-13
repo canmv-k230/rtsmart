@@ -21,7 +21,7 @@ menu "Board Configuration"
         bool "Fastboot, disable some log output"
         default n
 
-    config BSP_USING_SPI_NAND
+    menuconfig BSP_USING_SPI_NAND
         bool "Register board SPI NAND filesystem partitions"
         depends on LPKG_USING_SPINAND
         default y
@@ -74,7 +74,7 @@ menu "Board Configuration"
 
     endif
 
-    config BSP_USING_SPI_NOR
+    menuconfig BSP_USING_SPI_NOR
         bool "Boot SPI NOR filesystem partitions on SPI0 CS0"
         depends on RT_USING_DFS && RT_USING_SPI && RT_USING_SPI0
         select RT_USING_DFS_JFFS2
@@ -86,10 +86,9 @@ menu "Board Configuration"
             Register the board's spinor_parts.h partitions as MTD NOR devices
             for compressed JFFS2 using the native SPI NOR driver, with
             64 KiB erase blocks.
-
+    if BSP_USING_SPI_NOR
     config BSP_SPI_NOR_MAX_HZ
         int "Boot SPI NOR maximum clock (Hz)"
-        depends on BSP_USING_SPI_NOR
         range 1000000 100000000
         default 50000000
         help
@@ -99,12 +98,114 @@ menu "Board Configuration"
 
     config BSP_SPI_NOR_MAX_LINES
         int "Boot SPI NOR data lines wired"
-        depends on BSP_USING_SPI_NOR
         range 1 8
         default 4
         help
             Data lines between SPI0 and the flash: 1, 2, 4 or 8. Reads use the
             widest mode both the chip profile and this wiring allow.
+    endif
+
+    menuconfig BSP_USING_PDM_ARRAY
+        bool "PDM microphone array on a QSPI bus"
+        depends on RT_USING_SPI && (RT_USING_SPI1 || RT_USING_SPI2)
+        depends on RT_USING_DFS_DEVFS && RT_USING_POSIX && RT_USING_USERSPACE
+        select RT_USING_PDM_ARRAY
+        default n
+        help
+            Attach the Tang Nano 9K PDM microphone array and register
+            /dev/pdm_array0. The pins below are routed to the array at boot
+            and must not be used for anything else. Defaults are the
+            01Studio P1 header wiring. If the driver logs corrupted
+            replies, tune the bus RX sample delay (RT_SPI1_RXSD or
+            RT_SPI2_RXSD); see drivers/extdrv/pdm_array/README.md.
+
+    if BSP_USING_PDM_ARRAY
+
+    choice BSP_PDM_ARRAY_BUS
+        prompt "PDM array QSPI bus"
+        default BSP_PDM_ARRAY_ON_QSPI0 if RT_USING_SPI1
+        default BSP_PDM_ARRAY_ON_QSPI1
+
+        config BSP_PDM_ARRAY_ON_QSPI0
+            bool "spi1 (QSPI0)"
+            depends on RT_USING_SPI1
+        config BSP_PDM_ARRAY_ON_QSPI1
+            bool "spi2 (QSPI1)"
+            depends on RT_USING_SPI2
+    endchoice
+
+    config BSP_PDM_ARRAY_CS_PIN
+        int "PDM array CS# GPIO (software chip select)"
+        range 0 63
+        default 14
+
+    config BSP_PDM_ARRAY_SCK_PIN
+        int "PDM array SCK pin"
+        range 0 63
+        default 15
+
+    config BSP_PDM_ARRAY_IO0_PIN
+        int "PDM array IO0 pin"
+        range 0 63
+        default 16
+
+    config BSP_PDM_ARRAY_IO1_PIN
+        int "PDM array IO1 pin"
+        range 0 63
+        default 17
+
+    config BSP_PDM_ARRAY_IO2_PIN
+        int "PDM array IO2 pin"
+        range 0 63
+        default 18
+
+    config BSP_PDM_ARRAY_IO3_PIN
+        int "PDM array IO3 pin"
+        range 0 63
+        default 19
+
+    config BSP_PDM_ARRAY_IRQ_PIN
+        int "PDM array FIFO_IRQ GPIO (-1: poll the FIFO)"
+        range -1 63
+        default -1
+        help
+            GPIO wired to the FPGA's active-high FIFO_IRQ. Without it the
+            capture thread polls the FIFO four times per FIFO fill time.
+
+    config BSP_PDM_ARRAY_RESET_PIN
+        int "PDM array host reset GPIO (-1: none)"
+        range -1 63
+        default -1
+        help
+            GPIO wired to the FPGA's active-low host_reset_n (J5-2, FPGA
+            pin 37). The driver holds it high and pulses it low for 20 us
+            each time the device is opened, so every session starts from a
+            reset FPGA.
+
+    config BSP_PDM_ARRAY_MAX_HZ
+        int "PDM array maximum SCK (Hz)"
+        range 1000000 50000000
+        default 20000000
+        help
+            The driver identifies the FPGA at 10 MHz, then switches it to
+            rising-edge reply launch with enough register dummy cycles for
+            this SCK. SCK is the SSI clock divided by an even number, the
+            fastest such rate that, rounded to whole Hz, does not exceed
+            this value: from a 200 MHz SSI clock, 50000000, 33333333,
+            25000000 and 20000000 at the top. Above 20 MHz, check the
+            wiring with the RX sample delay
+            (RT_SPI1_RXSD / RT_SPI2_RXSD) as in
+            drivers/extdrv/pdm_array/README.md.
+
+    config BSP_PDM_ARRAY_BUFFER_MS
+        int "PDM array capture buffer (ms)"
+        range 10 2000
+        default 200
+        help
+            Audio held between the FPGA FIFO and the reader. Frames that arrive
+            while it is full are dropped and counted.
+
+    endif
 
     config RT_BOARD_ENABLE_PINMUX
         bool "Enable Pinmux Configure"

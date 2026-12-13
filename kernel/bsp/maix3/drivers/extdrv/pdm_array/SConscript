@@ -1,0 +1,8 @@
+from building import *
+
+cwd = GetCurrentDir()
+src = ['pdm_array_core.c', 'pdm_array_qspi.c', 'pdm_array_dev.c']
+
+group = DefineGroup('pdm_array', src, depend=['RT_USING_PDM_ARRAY'],
+                    CPPPATH=[cwd + '/inc'])
+Return('group')

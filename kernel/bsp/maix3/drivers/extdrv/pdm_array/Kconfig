@@ -1,0 +1,36 @@
+menuconfig RT_USING_PDM_ARRAY
+    bool "PDM microphone array (Tang Nano 9K FPGA on QSPI)"
+    depends on RT_USING_SPI
+    depends on RT_USING_DFS_DEVFS && RT_USING_POSIX && RT_USING_USERSPACE
+    select RT_USING_QSPI
+    default n
+    help
+        Driver for the Tang Nano 9K PDM microphone array (DEVICE_ID 0x00D1,
+        MAP_VERSION 2). The board attaches it to a QSPI bus and registers a
+        character device; see BSP_USING_PDM_ARRAY in the board menu.
+
+if RT_USING_PDM_ARRAY
+
+    config RT_PDM_ARRAY_THREAD_PRIORITY
+        int "Capture thread priority"
+        range 1 30
+        default 10
+        help
+            The thread drains the FPGA FIFO into the read buffer. The 32-mic
+            FIFO holds 5.3 ms of audio at 48 kHz, so it must outrank the
+            threads that consume the data.
+
+    config RT_PDM_ARRAY_THREAD_STACK_SIZE
+        int "Capture thread stack size"
+        range 2048 16384
+        default 4096
+
+    config RT_PDM_ARRAY_QUAD_COMMAND
+        bool "Send commands on four lines"
+        default n
+        help
+            Set LINK_CONFIG.QUAD_CMD so opcodes and arguments go out on
+            IO0-IO3: a burst command takes 6 SCK cycles instead of 24. The
+            saving is small next to the frames a burst carries.
+
+endif

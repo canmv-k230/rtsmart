@@ -92,5 +92,6 @@ endmenu
     source "drivers/extdrv/regulator/Kconfig"
     source "drivers/extdrv/ws2812/Kconfig"
     source "drivers/extdrv/onewire/Kconfig"
+    source "drivers/extdrv/pdm_array/Kconfig"
 
 endmenu
