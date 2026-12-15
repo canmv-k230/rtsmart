@@ -24,6 +24,12 @@ spec:
 
 ---
 
+# UPSTREAM_* context for the k230_automation notification (.upstream_context).
+include:
+  - project: canmv/k230/k230_automation
+    ref: dev
+    file: /.gitlab/ci/upstream-context.yml
+
 variables:
   FEISHU_WEBHOOK_URL: ""
 
@@ -34,12 +40,10 @@ default:
   timeout: 3 hours
 
 trigger_test:
+  # UPSTREAM_* variables come from k230_automation/ci/upstream-context.yml (see include:)
+  extends: .upstream_context
   variables:
     FEISHU_WEBHOOK_URL: $FEISHU_WEBHOOK_URL
-    UPSTREAM_CI_PROJECT_NAME: $CI_PROJECT_NAME
-    UPSTREAM_CI_COMMIT_BRANCH: $CI_COMMIT_BRANCH
-    UPSTREAM_CI_COMMIT_REF_NAME: $CI_COMMIT_REF_NAME
-    UPSTREAM_CI_COMMIT_SHA: $CI_COMMIT_SHA
     REPO_MANIFEST_URL: $[[ inputs.REPO_MANIFEST_URL ]]
     REPO_MANIFEST_XML: mpp_source.xml
     RTSMART_PARALLEL_BUILD: $[[ inputs.RTSMART_PARALLEL_BUILD ]]
