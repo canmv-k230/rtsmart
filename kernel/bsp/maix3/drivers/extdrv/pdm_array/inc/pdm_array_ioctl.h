@@ -18,12 +18,11 @@
 #include <rtthread.h>
 #include <stdint.h>
 
-/* Sample format of read() data. The FPGA filters produce 24-bit samples;
- * DC full scale is +-4,000,000 at 24 bits. */
+/* MAP_VERSION 4: DC full scale is +/-31250, 8000000 or 2048000000. */
 enum pdm_array_format {
-    PDM_ARRAY_FMT_S16 = 0, /* int16, rounded from 24 bits */
+    PDM_ARRAY_FMT_S16 = 0, /* int16 */
     PDM_ARRAY_FMT_S24 = 1, /* int32 holding the 24-bit sample, sign-extended */
-    PDM_ARRAY_FMT_S32 = 2, /* int32 holding the 24-bit sample << 8 */
+    PDM_ARRAY_FMT_S32 = 2, /* int32; low byte zero on compact FPGA builds */
 };
 
 #define PDM_ARRAY_MAX_RATES 8
@@ -34,6 +33,9 @@ struct pdm_array_info {
     uint32_t rate_count;
     uint32_t rates[PDM_ARRAY_MAX_RATES]; /* supported sample rates, Hz */
     uint32_t sck_hz;     /* SCK the link runs at */
+    uint32_t diag_caps, build_id;
+    uint32_t device_id, map_version, format_mask, link_config;
+    uint32_t audio_caps, page_mask, git_hash, build_flags;
 };
 
 struct pdm_array_params {
@@ -58,14 +60,15 @@ struct pdm_array_stats {
     uint64_t bad_frames;     /* frames discarded for a bad sync byte or CRC */
     uint64_t buffer_dropped; /* frames discarded because reading fell behind */
     uint32_t max_fifo_level; /* highest FPGA FIFO level seen, in frames */
-    uint32_t reserved;
+    uint32_t order_errors;   /* rejected duplicate/backward frames; formerly reserved */
 };
 
 /* Per-mic gain, unsigned Q4.12: PDM_ARRAY_GAIN_UNITY is 0 dB, 0 mutes, and
- * 0xffff is x15.9998 (+24.08 dB). The FPGA scales each 24-bit sample by it,
- * rounding half up, before clipping to +-4,194,304 and 16-bit rounding.
+ * 0xffff is x15.9998 (+24.08 dB). Applied before output rounding and
+ * saturation to the selected signed PCM range.
  * Every mic starts each open() at 0 dB. */
 #define PDM_ARRAY_GAIN_UNITY 0x1000u
+#define PDM_ARRAY_GAIN_AUTO  0xffffffffu
 
 struct pdm_array_read {
     void *buf;            /* in: room for `frames` frames */
@@ -75,10 +78,26 @@ struct pdm_array_read {
     uint32_t reserved;
 };
 
+struct pdm_array_start_ext {
+    struct pdm_array_params params;
+    uint32_t test;       /* 0 live, 1..5 diagnostic mode; bits 12:8 SINGLE source */
+    uint32_t dc_mode;    /* 0 bypass, 1/2/3 approx. 10/20/80 Hz */
+    uint32_t map_count;  /* map[0..count-1] permutes this prefix, rest identity */
+    uint8_t map[32];
+    uint8_t delay[32];   /* 0..63 PDM ticks per physical mic, before map */
+    uint32_t fir_profile; /* 0 compensated, 1 plain, 2 narrow, 3 wide speech */
+    uint32_t spike_set, spike_threshold; /* override default 1024; 0 disables */
+    uint32_t mute_mask;   /* physical mics; does not change the frame size */
+    uint32_t limit_level; /* S16 units, 0 bypasses, 1..32767 */
+    uint32_t rx_phase;    /* odd/even nibbles 5..9, zero selects 0x88 */
+};
+
+
 struct pdm_array_gain {
     uint32_t first;     /* first mic */
     uint32_t count;     /* mics, 1..mics - first */
     uint16_t gain[32];  /* gain[i] applies to mic first + i */
+    uint32_t ramp_frames; /* SET: AUTO, 0 (step), 64, 256 or 1024 */
 };
 
 /* Geometry of the FPGA; valid from open(). */
@@ -93,11 +112,45 @@ struct pdm_array_gain {
  * lost, so the next call starts after the gap. Frames queued before STOP or
  * an error are still returned; after that EPIPE (stopped) or the error. */
 #define PDM_ARRAY_IOC_READ _IOWR('m', 5, struct pdm_array_read)
-/* Set mic gains while stopped: EBUSY while started, EINVAL for a range
- * outside the mics. They hold for every capture until changed or close(). */
+/* While stopped, AUTO and 0 write directly. During capture, AUTO uses a
+ * 256-frame ramp if available, else an atomic step. EBUSY if no shadow
+ * registers or a previous update is still active. Returns on acceptance. */
 #define PDM_ARRAY_IOC_SET_GAIN _IOW('m', 6, struct pdm_array_gain)
 /* Read mics first..first + count - 1 into gain[0..count - 1] from the
- * FPGA's registers. Allowed at any time, also while capturing. */
+ * FPGA's registers. During a ramp this reads the committed target. */
 #define PDM_ARRAY_IOC_GET_GAIN _IOWR('m', 7, struct pdm_array_gain)
+/* As START, with optional verified audio routing, filtering and diagnostic source. */
+#define PDM_ARRAY_IOC_START_EXT _IOWR('m', 8, struct pdm_array_start_ext)
+/* While stopped: scan physical PDM inputs; one bit per suspected disconnect. */
+#define PDM_ARRAY_IOC_DETECT _IOR('m', 9, uint32_t)
+#define PDM_ARRAY_IOC_POLARITY _IOW('m', 10, uint32_t)
+struct pdm_array_meters {
+    uint32_t audio_caps, diag_caps;
+    uint32_t clipped;       /* Sticky output slot mask. */
+    uint32_t drops, fifo_peak;
+    uint16_t peak[32];      /* Maximum absolute output in 16-bit units. */
+    uint16_t spikes[32];    /* Saturating counts per output slot, before host AGC. */
+    uint32_t snapshot;      /* Frozen after STOP; cleared by the next START. */
+    uint32_t metric_caps, pdm_epoch, pdm_length, pcm_epoch;
+    uint16_t pdm_ones[32];  /* Physical inputs; all remaining arrays are output slots. */
+    uint16_t window_spikes[32];
+    uint32_t first_spike[32], rms_q8[32];
+    int32_t dc_q10[32];     /* Signed sum of 1024 S16 samples. */
+};
+#define PDM_ARRAY_IOC_METERS _IOR('m', 11, struct pdm_array_meters)
+
+/* Stopped only. Index 0..1023 addresses two reserved User Flash pages.
+ * 1 read, 2 program, 3 erase (index 0 or 512). */
+struct pdm_array_flash {
+    uint32_t op, index, value;
+};
+#define PDM_ARRAY_IOC_FLASH _IOWR('m', 12, struct pdm_array_flash)
+
+struct pdm_array_timing {
+    uint64_t epoch;
+    uint32_t valid, apply_frame;
+};
+#define PDM_ARRAY_IOC_TIMING _IOR('m', 13, struct pdm_array_timing)
+#define PDM_ARRAY_IOC_MUTE _IOW('m', 14, uint32_t)
 
 #endif

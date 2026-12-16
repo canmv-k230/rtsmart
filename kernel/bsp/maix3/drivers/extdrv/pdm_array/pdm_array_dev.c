@@ -148,23 +148,77 @@ static int ioc_read(struct pdm_array *pa, void *args)
 static int pa_ioctl(struct dfs_fd *fd, int cmd, void *args)
 {
     struct pdm_array *pa = file_array(fd);
-    struct pdm_array_params params;
+    struct pdm_array_start_ext start = {0};
+    rt_size_t start_size;
     struct pdm_array_stats stats;
     struct pdm_array_gain gain;
+    struct pdm_array_timing timing = {0};
+    rt_uint32_t disconnected;
+    rt_uint32_t mask;
+    struct pdm_array_meters meters = {0};
+    struct pdm_array_flash flash;
     int ret;
 
     switch ((unsigned int)cmd) {
-    case PDM_ARRAY_IOC_INFO:
-        return lwp_put_to_user_ex(args, &pa->info, sizeof(pa->info)) ? -EFAULT : 0;
-    case PDM_ARRAY_IOC_START:
-        if (lwp_get_from_user_ex(&params, args, sizeof(params)))
+    case PDM_ARRAY_IOC_FLASH:
+        if (lwp_get_from_user_ex(&flash, args, sizeof(flash)))
             return -EFAULT;
         if (rt_mutex_take_interruptible(&pa->lock, RT_WAITING_FOREVER) != RT_EOK)
             return -EINTR;
-        ret = pdm_array_start(pa, &params);
+        ret = pdm_array_flash_op(pa, &flash);
         rt_mutex_release(&pa->lock);
-        if (!ret && lwp_put_to_user_ex(args, &params, sizeof(params)))
+        if (!ret && flash.op == 1 && lwp_put_to_user_ex(args, &flash, sizeof(flash)))
+            return -EFAULT;
+        return ret;
+    case PDM_ARRAY_IOC_INFO:
+        return lwp_put_to_user_ex(args, &pa->info, sizeof(pa->info)) ? -EFAULT : 0;
+    case PDM_ARRAY_IOC_TIMING:
+        if (rt_mutex_take_interruptible(&pa->lock, RT_WAITING_FOREVER) != RT_EOK)
+            return -EINTR;
+        ret = pdm_array_get_timing(pa, &timing);
+        rt_mutex_release(&pa->lock);
+        if (!ret && lwp_put_to_user_ex(args, &timing, sizeof(timing)))
+            return -EFAULT;
+        return ret;
+    case PDM_ARRAY_IOC_MUTE:
+    case PDM_ARRAY_IOC_POLARITY:
+        if (lwp_get_from_user_ex(&mask, args, sizeof(mask)))
+            return -EFAULT;
+        if (rt_mutex_take_interruptible(&pa->lock, RT_WAITING_FOREVER) != RT_EOK)
+            return -EINTR;
+        ret = (unsigned int)cmd == PDM_ARRAY_IOC_MUTE ? pdm_array_set_mute(pa, mask) :
+                                                       pdm_array_set_polarity(pa, mask);
+        rt_mutex_release(&pa->lock);
+        return ret;
+    case PDM_ARRAY_IOC_METERS:
+        if (rt_mutex_take_interruptible(&pa->lock, RT_WAITING_FOREVER) != RT_EOK)
+            return -EINTR;
+        ret = pdm_array_get_meters(pa, &meters);
+        rt_mutex_release(&pa->lock);
+        if (!ret && lwp_put_to_user_ex(args, &meters, sizeof(meters)))
+            return -EFAULT;
+        return ret;
+    case PDM_ARRAY_IOC_DETECT:
+        if (rt_mutex_take_interruptible(&pa->lock, RT_WAITING_FOREVER) != RT_EOK)
+            return -EINTR;
+        ret = pdm_array_detect(pa, &disconnected);
+        rt_mutex_release(&pa->lock);
+        if (!ret && lwp_put_to_user_ex(args, &disconnected, sizeof(disconnected)))
+            return -EFAULT;
+        return ret;
+    case PDM_ARRAY_IOC_START:
+    case PDM_ARRAY_IOC_START_EXT:
+        start_size = (unsigned int)cmd == PDM_ARRAY_IOC_START ? sizeof(start.params) : sizeof(start);
+        if (lwp_get_from_user_ex(&start, args, start_size))
+            return -EFAULT;
+        if (rt_mutex_take_interruptible(&pa->lock, RT_WAITING_FOREVER) != RT_EOK)
+            return -EINTR;
+        ret = pdm_array_start(pa, &start);
+        if (!ret && lwp_put_to_user_ex(args, &start, start_size)) {
+            pdm_array_stop(pa);
             ret = -EFAULT;
+        }
+        rt_mutex_release(&pa->lock);
         return ret;
     case PDM_ARRAY_IOC_STOP:
         rt_mutex_take(&pa->lock, RT_WAITING_FOREVER);

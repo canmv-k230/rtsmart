@@ -6,7 +6,7 @@ menuconfig RT_USING_PDM_ARRAY
     default n
     help
         Driver for the Tang Nano 9K PDM microphone array (DEVICE_ID 0x00D1,
-        MAP_VERSION 2). The board attaches it to a QSPI bus and registers a
+        MAP_VERSION 4). The board attaches it to a QSPI bus and registers a
         character device; see BSP_USING_PDM_ARRAY in the board menu.
 
 if RT_USING_PDM_ARRAY

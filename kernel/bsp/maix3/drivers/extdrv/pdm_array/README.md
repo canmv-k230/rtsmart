@@ -1,10 +1,17 @@
 # PDM microphone array
 
 Driver for the Tang Nano 9K PDM microphone array (`DEVICE_ID` 0x00D1,
-`MAP_VERSION` 2): 16 or 32 microphones behind an FPGA that filters PDM to
+`MAP_VERSION` 4): 16 or 32 microphones behind an FPGA that filters PDM to
 PCM and queues frames for a QSPI host. `pdm_array_core.h` summarizes the
 FPGA protocol the driver relies on: commands, registers, result codes and
 the frame layout.
+
+The header lists the registers in address order under the FPGA TRM's
+block headings (`PA_REG_*`), then the pages behind the 0x80..0xBF window
+(`PA_PAGE_*`, words as `PA_P<page>_*`), then field values and bits. The
+FPGA repository's `tests/test_register_map.py` checks it against the RTL
+and the TRM when `PDM_K230_DRIVER` points at this directory; run it after
+editing the map on either side.
 
 | File | Responsibility |
 | --- | --- |
@@ -58,8 +65,20 @@ does not touch the FPGA, so it may be configured after boot.
   microphone starts at 0 dB (the reset pulse does that; without a reset
   pin, the driver writes the gain registers). One open file at a time.
   `PDM_ARRAY_IOC_INFO` reports the geometry, the rates and the SCK in use.
-- `PDM_ARRAY_IOC_SET_GAIN` sets per-microphone gains while stopped (see
-  Gain); `PDM_ARRAY_IOC_GET_GAIN` reads them back at any time.
+- `PDM_ARRAY_IOC_FLASH` performs one stopped-only User Flash operation
+  (read/program word 0..1023 or erase at 0/512). The device lock covers
+  page selection, key, command, completion polling and page restoration.
+  V4 discovers page geometry and presence at 0xFD/0xFE. Only 0x80..0xBF
+  follows PAGE_SEL (0xFF). Page 1 is Flash, page 2 physical delay and
+  page 3 logical spike counts. The driver checks the directory at open
+  and restores the previous page after each operation. Deploy the V4
+  bitstream and driver together; the V3 map is incompatible.
+  Do not retry destructive operations blindly. Serialize the complete
+  journal transaction in the application. Calibration selection and
+  validation are USB server policies; bare HAL gains still start at unity.
+- `PDM_ARRAY_IOC_SET_GAIN` sets per-microphone gains while stopped or,
+  with shadow registers, during capture (see Gain).
+  `PDM_ARRAY_IOC_GET_GAIN` reads them back at any time.
 - `PDM_ARRAY_IOC_START` takes a rate in Hz, a sample format, a channel mask
   and a watermark, programs the FPGA, checks its frame size, allocates the
   read buffer and starts the capture thread. The first frame follows a
@@ -107,17 +126,64 @@ stopped and started again. Nothing is retried: the FPGA frees each frame as
 a burst sends it, so a corrupted burst cannot be read again, and its small
 FIFO leaves no time for it anyway. Fix the link instead (see Link timing).
 
+## V4 controls
+
+Use the structures in [inc/pdm_array_ioctl.h](inc/pdm_array_ioctl.h). Rebuild
+the kernel, HAL and applications together: INFO and the gain ioctls encode
+the structure size in the command number. Capabilities are read at open.
+Close and reopen after replacing the FPGA image.
+
+`PDM_ARRAY_IOC_INFO` includes `device_id`, `map_version`, `format_mask`
+(bits 0..2 for S16/S24/S32, bit 8 for a native 32-bit FIFO), `link_config`,
+`audio_caps`, `diag_caps`, `page_mask`, `build_id`, `git_hash` and
+`build_flags`. See `pdm_array_core.h` for the bit definitions. Build flags
+indicate a dirty tree (bit 0), valid Git identity (1), diagnostic test
+support (2) and an open-source flow build (3).
+
+`PDM_ARRAY_IOC_START_EXT` takes the same `params` as START. Zero-initialize
+the rest for START defaults. Invalid options return `EINVAL`; valid options
+requiring absent FPGA features return `ENOSYS`.
+
+| Field | Values and meaning |
+| --- | --- |
+| `test` | 0 live, 1 PCM ramp, 2 DC, 3 PRBS, 4 common tone, `5 \| (mic << 8)` tone on one physical mic (zero-based) |
+| `dc_mode` | 0 bypass, 1/2/3 high-pass at approximately 10/20/80 Hz |
+| `map_count`, `map[]` | Permute the first `map_count` slots (0..mic count). Each source in that prefix must appear exactly once; other slots retain identity. |
+| `delay[]` | 0..63 PDM ticks per physical input, before mapping. Unused entries must be zero. |
+| `fir_profile` | 0 compensated, 1 plain, 2 narrow speech, 3 wide speech |
+| `spike_set`, `spike_threshold` | Set `spike_set=1` to override the default 1024. Threshold 0 disables counting; range 0..32768 in S16 units. |
+| `mute_mask` | One bit per physical input, without changing the frame size. Bits beyond the mic count must be zero. |
+| `limit_level` | 0 bypass, otherwise ceiling 1..32767 in S16 units |
+| `rx_phase` | Odd/even phase nibbles each 5..9, or zero for the default 0x88 |
+
+- `PDM_ARRAY_IOC_DETECT` requires stopped capture. It returns a mask of
+  suspected disconnected physical inputs. The scan holds the device lock
+  for a 60 ms wait and, if needed, another 30 ms plus bus time. Other
+  operations needing that lock wait for it.
+- `PDM_ARRAY_IOC_POLARITY` inverts the selected physical inputs. Set it
+  while stopped; it persists across captures until changed or closed.
+- `PDM_ARRAY_IOC_MUTE` changes the physical mute mask during capture.
+  A live update ramps one 16-bit bank. Changing both banks in one call
+  returns `EINVAL` without writing either. An unchanged mask returns
+  `EALREADY`; staging or a busy ramp returns `EBUSY`.
+- `PDM_ARRAY_IOC_METERS` returns live readings during capture. After STOP,
+  check `snapshot` before using frozen data and `metric_caps` for available
+  window metrics. The next START clears the snapshot. Density counts use
+  physical inputs; peaks, clip flags and spike counts use output slots.
+- `PDM_ARRAY_IOC_TIMING` reports the frame-zero epoch in 48 MHz ticks
+  when `valid & 1`, and the first frame using the latest live update
+  when `valid & 2`. This is the start of a ramp, not its completion.
+
 ## Sample formats
 
 | Format | Bytes per sample | FPGA sends | Value |
 | --- | ---: | ---: | --- |
-| `PDM_ARRAY_FMT_S16` | 2 | 2 | 24-bit sample rounded half up to 16 bits |
+| `PDM_ARRAY_FMT_S16` | 2 | 2 | signed PCM rounded half up to 16 bits |
 | `PDM_ARRAY_FMT_S24` | 4 | 3 | 24-bit sample, sign-extended |
-| `PDM_ARRAY_FMT_S32` | 4 | 3 | 24-bit sample << 8 |
+| `PDM_ARRAY_FMT_S32` | 4 | 4 | S32_LE, low byte zero only on compact builds |
 
-Frames carry only the enabled microphones. DC full scale is +-4,000,000 on
-the 24-bit scale (+-15,625 in S16); samples clip at +-4,194,304. An unwired
-PDM lane reads -4,000,000.
+DC full scale is +/-31,250, +/-8,000,000 or +/-2,048,000,000 respectively.
+START checks format support and reads back both the wire word and frame sizes.
 
 ## Gain
 
@@ -130,12 +196,17 @@ a few tenths of a dB match microphone sensitivities for beamforming, and
 some gain lifts quiet signals clear of `S16`'s rounding. It does not move
 the microphone's own overload point or noise floor.
 
-`PDM_ARRAY_IOC_SET_GAIN` takes a first microphone, a count and the values:
+`PDM_ARRAY_IOC_SET_GAIN` takes a physical mic range, gain values and
+`ramp_frames`. An invalid range returns `EINVAL`. Gains persist across
+captures until changed or closed.
 
-- Only while stopped, as the FPGA refuses gain writes while it captures
-  (`EBUSY`). A gain holds for every capture until it is changed or the
-  file is closed.
-- `EINVAL` for microphones the FPGA does not have.
+- While stopped, use 0 or `PDM_ARRAY_GAIN_AUTO` for direct writes.
+- During capture, 0 commits an atomic step. Supported ramps are 64, 256
+  and 1024 frames. AUTO chooses 256 when available, otherwise a step.
+  No shadow registers or a busy update returns `EBUSY`; requesting an
+  explicit ramp without ramp support returns `ENOSYS`.
+- Success means the FPGA accepted the update. During a ramp, GET_GAIN
+  reads the committed target. Already queued samples do not change.
 
 `PDM_ARRAY_IOC_GET_GAIN` reads the FPGA's gain registers, so it shows what
 the FPGA holds, also after a reset or a reconfiguration. Register reads are
@@ -144,8 +215,8 @@ thread's bursts.
 
 ## Throughput and watermark
 
-A frame is 8 bytes plus 2 or 3 per enabled microphone: 104 bytes for 32
-microphones in 24-bit, 5.0 MB/s at 48 kHz, against 16.7 MB/s raw on four
+A frame is 8 bytes plus 2, 3 or 4 per enabled microphone: 136 bytes for 32
+microphones in S32, 6.528 MB/s at 48 kHz, against 16.7 MB/s raw on four
 lines at 33.3 MHz SCK. The FPGA FIFO holds 256 frames with 32 microphones
 (5.3 ms at 48 kHz) and 512 with 16 (10.7 ms). Use FIFO_IRQ for 32
 microphones at high rates.
@@ -234,3 +305,17 @@ The `drv_pdm_array` HAL in `rtsmart_hal` wraps this ABI.
 `examples/peripheral/pdm_array` captures, reports the counters and can save
 a `.pdmcap` file or one WAV file per microphone;
 `examples/peripheral/pdm_array_usb` serves the array to host tools over USB.
+
+## Host checks
+
+From this directory, run the control tests with GCC and the address and
+undefined-behavior sanitizers. The mock bus covers option validation,
+page selection, live controls, STOP and lost-write replies. It does not
+exercise the capture thread or QSPI hardware.
+
+```sh
+python3 tests/run_tests.py
+PDM_K230_DRIVER="$PWD" python3 "$FPGA_REPO/tests/test_register_map.py"
+```
+
+Set `FPGA_REPO` to the FPGA checkout for the second command.

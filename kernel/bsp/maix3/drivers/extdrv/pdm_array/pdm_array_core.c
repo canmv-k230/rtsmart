@@ -25,9 +25,7 @@
 /* RATE codes. */
 static const rt_uint32_t rate_hz[] = {8000, 16000, 24000, 32000, 48000};
 
-/* PCM_FORMAT value and bytes per sample for each read() format. The FPGA
- * sends 16-bit samples in 2 bytes and 24-bit ones in 3, which the driver
- * widens to 4 for read(). */
+/* Only packed S24 needs widening for read(). */
 static const struct {
     rt_uint8_t code;
     rt_uint8_t word_bytes; /* read() */
@@ -35,7 +33,7 @@ static const struct {
 } formats[] = {
     [PDM_ARRAY_FMT_S16] = {PA_FORMAT_16, 2, 2},
     [PDM_ARRAY_FMT_S24] = {PA_FORMAT_24, 4, 3},
-    [PDM_ARRAY_FMT_S32] = {PA_FORMAT_24, 4, 3},
+    [PDM_ARRAY_FMT_S32] = {PA_FORMAT_32, 4, 4},
 };
 
 #define PA_CRC_POLY 0xedb88320u           /* reflected */
@@ -193,10 +191,72 @@ int pdm_array_identify(struct pdm_array *pa)
     if ((ret = link_setup(pa)))
         goto fail;
     /* At the link's full speed, which checks it. */
-    if ((ret = pdm_array_reg_read(pa, PA_REG_MIC_COUNT, &mics)) ||
+    if ((ret = pdm_array_reg_read(pa, PA_REG_LINK_CONFIG, &info->link_config)) ||
+        (ret = pdm_array_reg_read(pa, PA_REG_MIC_COUNT, &mics)) ||
+        (ret = pdm_array_reg_read(pa, PA_REG_FORMAT_MASK, &info->format_mask)) ||
         (ret = pdm_array_reg_read(pa, PA_REG_FIFO_DEPTH, &depth)) ||
-        (ret = pdm_array_reg_read(pa, PA_REG_RATE_MASK, &rates)))
+        (ret = pdm_array_reg_read(pa, PA_REG_RATE_MASK, &rates)) ||
+        (ret = pdm_array_reg_read(pa, PA_REG_AUDIO_CAPS, &info->audio_caps)) ||
+        (ret = pdm_array_reg_read(pa, PA_REG_DIAG_CAPS, &info->diag_caps)))
         goto fail;
+    if (info->link_config != pa->link_config || !(info->format_mask & PA_FMASK_PCM) ||
+        (info->format_mask & ~(PA_FMASK_PCM | PA_FMASK_FIFO32))) {
+        LOG_E("invalid link 0x%04x (expected 0x%04x) or FORMAT_MASK 0x%04x",
+              info->link_config, pa->link_config, info->format_mask);
+        ret = -EPROTO;
+        goto fail;
+    }
+    rt_uint32_t geometry;
+    if ((ret = pdm_array_reg_read(pa, PA_REG_PAGE_INFO, &geometry)) ||
+        (ret = pdm_array_reg_read(pa, PA_REG_PAGE_MASK, &info->page_mask)))
+        goto fail;
+    rt_uint32_t layout = (info->diag_caps & PA_DIAG_REG_PAGE) ? (PA_PAGE_COUNT << 8) | PA_PAGE_SIZE : 0;
+    rt_uint32_t required = ((info->diag_caps & PA_DIAG_USER_FLASH) ? 1u << PA_PAGE_FLASH : 0) |
+                           ((info->audio_caps & PA_AUDIO_DELAY) ? 1u << PA_PAGE_DELAY : 0) |
+                           ((info->diag_caps & PA_DIAG_SPIKES) ? 1u << PA_PAGE_SPIKES : 0);
+    if (geometry != layout || (!geometry && info->page_mask) || (info->page_mask & required) != required) {
+        LOG_E("inconsistent FPGA page directory: geometry=0x%04x pages=0x%04x", geometry, info->page_mask);
+        ret = -EPROTO;
+        goto fail;
+    }
+    info->device_id = id;
+    info->map_version = version;
+    info->build_id = 0;
+    info->git_hash = 0;
+    info->build_flags = 0;
+    if (info->diag_caps & PA_DIAG_BUILD_ID) {
+        rt_uint32_t lo, hi;
+        if ((ret = pdm_array_reg_read(pa, PA_REG_BUILD_LO, &lo)) ||
+            (ret = pdm_array_reg_read(pa, PA_REG_BUILD_HI, &hi)))
+            goto fail;
+        info->build_id = lo | (hi << 16);
+    }
+    if (info->diag_caps & PA_DIAG_GIT) {
+        rt_uint32_t flags, lo, hi;
+        if ((ret = pdm_array_reg_read(pa, PA_REG_BUILD_FLAGS, &flags)) ||
+            (ret = pdm_array_reg_read(pa, PA_REG_GIT_HASH_LO, &lo)) ||
+            (ret = pdm_array_reg_read(pa, PA_REG_GIT_HASH_HI, &hi)))
+            goto fail;
+        if (!(flags & PA_BUILD_TEST_MODE) != !(info->diag_caps & PA_DIAG_TEST_MODE)) {
+            LOG_E("inconsistent FPGA BUILD_FLAGS 0x%04x vs DIAG_CAPS 0x%04x", flags, info->diag_caps);
+            ret = -EPROTO;
+            goto fail;
+        }
+        info->git_hash = lo | (hi << 16);
+        info->build_flags = flags;
+        if (flags & PA_BUILD_DIRTY)
+            LOG_W("FPGA bitstream built from dirty worktree (BUILD=%08x GIT=%08x)", info->build_id, info->git_hash);
+        if (flags & PA_BUILD_TEST_MODE)
+            LOG_W("FPGA bitstream is a diagnostic TEST_MODE image (BUILD=%08x)", info->build_id);
+        if (flags & PA_BUILD_OSS) {
+            LOG_W("FPGA bitstream built with OSS flow (33 MHz max, BUILD=%08x)", info->build_id);
+            if (pa->max_hz > 33333333u) {
+                pa->max_hz = 33333333u;
+                if ((ret = link_setup(pa)) || (ret = pdm_array_reg_read(pa, PA_REG_LINK_CONFIG, &info->link_config)))
+                    goto fail;
+            }
+        }
+    }
     if ((mics != 16 && mics != 32) || !depth) {
         LOG_E("unexpected geometry: %u mics, FIFO %u frames", mics, depth);
         ret = -EPROTO;
@@ -210,7 +270,7 @@ int pdm_array_identify(struct pdm_array *pa)
     for (rt_uint32_t mic = 0; mic < ARRAY_LEN(pa->gain); mic++)
         pa->gain[mic] = PDM_ARRAY_GAIN_UNITY;
     pa->gain_changed = 0;
-    for (rt_uint32_t mic = 0; pa->reset_pin < 0 && mic < mics; mic++)
+    for (rt_uint32_t mic = 0; (info->audio_caps & PA_AUDIO_GAIN) && pa->reset_pin < 0 && mic < mics; mic++)
         if ((ret = pdm_array_reg_write(pa, PA_REG_GAIN + mic, PDM_ARRAY_GAIN_UNITY)))
             goto fail;
 
@@ -233,6 +293,8 @@ fail:
 void pdm_array_close(struct pdm_array *pa)
 {
     pdm_array_stop(pa);
+    if (pa->polarity_changed)
+        pdm_array_set_polarity(pa, 0);
     /* Gains back to 0 dB too, before the link settings change. */
     for (rt_uint32_t mic = 0; pa->gain_changed; mic++) {
         if (pa->gain_changed & (1u << mic)) {
@@ -250,15 +312,88 @@ void pdm_array_close(struct pdm_array *pa)
     }
 }
 
+static int write_checked(struct pdm_array *pa, rt_uint8_t reg, rt_uint32_t value)
+{
+    rt_uint32_t actual;
+    int ret;
+
+    if ((ret = pdm_array_reg_write(pa, reg, value)) || (ret = pdm_array_reg_read(pa, reg, &actual)))
+        return ret;
+    if (actual != value) {
+        LOG_E("register 0x%02x: wrote 0x%04x, read 0x%04x", reg, value, actual);
+        return -EPROTO;
+    }
+    return 0;
+}
+
+/* pa->lock serializes gain transactions, but the reader can keep draining
+ * the FIFO between individual QSPI transfers. */
+static int commit_gain(struct pdm_array *pa, const struct pdm_array_gain *g, rt_uint32_t frames)
+{
+    rt_uint32_t status, cmd;
+    int ret;
+
+    if (!(pa->info.audio_caps & PA_AUDIO_GAIN_SHADOW))
+        return -EBUSY;
+    switch (frames) {
+    case 0:    cmd = PA_GAIN_CTRL_STEP; break;
+    case 64:   cmd = PA_GAIN_CTRL_RAMP64; break;
+    case 256:  cmd = PA_GAIN_CTRL_RAMP256; break;
+    case 1024: cmd = PA_GAIN_CTRL_RAMP1024; break;
+    default:   return -EINVAL;
+    }
+    if (frames && !(pa->info.audio_caps & PA_AUDIO_GAIN_RAMP))
+        return -ENOSYS;
+    if ((ret = pdm_array_reg_read(pa, PA_REG_GAIN_CTRL, &status)))
+        return ret;
+    if (status & PA_GAIN_CTRL_BUSY)
+        return -EBUSY;
+    /* Recover a transaction left open by a lost response or failed discard. */
+    if ((status & PA_GAIN_CTRL_STAGING) && (ret = pdm_array_reg_write(pa, PA_REG_GAIN_CTRL, PA_GAIN_CTRL_DISCARD)))
+        return ret;
+    if ((ret = pdm_array_reg_write(pa, PA_REG_GAIN_CTRL, PA_GAIN_CTRL_BEGIN)) ||
+        (ret = pdm_array_reg_read(pa, PA_REG_GAIN_CTRL, &status)))
+        goto abort;
+    if (!(status & PA_GAIN_CTRL_STAGING) || (status & PA_GAIN_CTRL_BUSY)) {
+        ret = -EPROTO;
+        goto abort;
+    }
+    for (rt_uint32_t i = 0; i < g->count; i++)
+        if ((ret = write_checked(pa, PA_REG_GAIN + g->first + i, g->gain[i])))
+            goto abort;
+
+    /* A timed-out commit can still reach the FPGA. Restore on close(). */
+    for (rt_uint32_t i = 0; i < g->count; i++)
+        pa->gain_changed |= 1u << (g->first + i);
+    ret = pdm_array_reg_write(pa, PA_REG_GAIN_CTRL, cmd);
+    if (!ret)
+        return 0;
+abort:
+    pdm_array_reg_write(pa, PA_REG_GAIN_CTRL, PA_GAIN_CTRL_DISCARD);
+    return ret;
+}
+
 int pdm_array_set_gain(struct pdm_array *pa, const struct pdm_array_gain *g)
 {
     rt_uint32_t mics = pa->info.mics;
+    rt_uint32_t frames = g->ramp_frames;
     int ret;
 
-    if (pa->thread)
-        return -EBUSY;
     if (g->first >= mics || !g->count || g->count > mics - g->first)
         return -EINVAL;
+    if (frames == PDM_ARRAY_GAIN_AUTO)
+        frames = pa->thread && (pa->info.audio_caps & PA_AUDIO_GAIN_RAMP) ? 256 : 0;
+    if (pa->thread) {
+        if ((ret = commit_gain(pa, g, frames)))
+            return ret;
+    } else if (frames) {
+        return -EINVAL;
+    } else if (!(pa->info.audio_caps & PA_AUDIO_GAIN)) {
+        for (rt_uint32_t i = 0; i < g->count; i++)
+            if (g->gain[i] != PDM_ARRAY_GAIN_UNITY)
+                return -ENOSYS;
+        return 0;
+    }
     /* Write every value, even one the FPGA should already hold: it may have
      * been reconfigured since. */
     for (rt_uint32_t i = 0; i < g->count; i++) {
@@ -266,9 +401,11 @@ int pdm_array_set_gain(struct pdm_array *pa, const struct pdm_array_gain *g)
 
         /* Record it first: a timed-out write may still have committed, and
          * close() must then put it back. */
-        pa->gain_changed |= 1u << mic;
-        if ((ret = pdm_array_reg_write(pa, PA_REG_GAIN + mic, g->gain[i])))
-            return ret;
+        if (!pa->thread) {
+            pa->gain_changed |= 1u << mic;
+            if ((ret = pdm_array_reg_write(pa, PA_REG_GAIN + mic, g->gain[i])))
+                return ret;
+        }
         pa->gain[mic] = g->gain[i];
         if (g->gain[i] == PDM_ARRAY_GAIN_UNITY)
             pa->gain_changed &= ~(1u << mic);
@@ -284,6 +421,10 @@ int pdm_array_get_gain(struct pdm_array *pa, struct pdm_array_gain *g)
     if (g->first >= mics || !g->count || g->count > mics - g->first)
         return -EINVAL;
     for (rt_uint32_t i = 0; i < g->count; i++) {
+        if (!(pa->info.audio_caps & PA_AUDIO_GAIN)) {
+            g->gain[i] = PDM_ARRAY_GAIN_UNITY;
+            continue;
+        }
         /* The registers, not what was written: they also show a reset or a
          * reconfiguration. Reads are allowed while capturing; the bus lock
          * puts them between the capture thread's bursts. */
@@ -328,12 +469,8 @@ int pdm_array_dequeue(struct pdm_array *pa, void *buf, rt_size_t frames, rt_uint
     return (int)n;
 }
 
-/* One frame's samples in read() layout: 16-bit ones as they are, 24-bit
- * ones widened from 3 bytes to 4 by the vector unit (capture_thread turns
- * it on). A segment load puts the samples' first, second and third bytes
- * in three register groups; a segment store interleaves four groups: a
- * zero byte and the three for S32, the three and their sign for S24. On
- * the K230, 32 samples take 43 ns, against 174 ns a byte at a time. */
+/* S16 and S32 are already in read() layout. For S24 the vector segment
+ * load separates the three bytes; the store interleaves them with the sign. */
 static void copy_samples(struct pdm_array *pa, rt_uint8_t *dst, const rt_uint8_t *src)
 {
     rt_size_t n, vl;
@@ -343,22 +480,13 @@ static void copy_samples(struct pdm_array *pa, rt_uint8_t *dst, const rt_uint8_t
         return;
     }
     for (n = pa->channels; n; n -= vl, src += 3 * vl, dst += 4 * vl) {
-        if (pa->format == PDM_ARRAY_FMT_S32)
-            __asm__ volatile("vsetvli %0, %1, e8, m2, ta, ma\n"
-                             "vlseg3e8.v v10, (%2)\n"
-                             "vmv.v.i v8, 0\n"
-                             "vsseg4e8.v v8, (%3)\n"
-                             : "=&r"(vl)
-                             : "r"(n), "r"(src), "r"(dst)
-                             : "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "memory");
-        else
-            __asm__ volatile("vsetvli %0, %1, e8, m2, ta, ma\n"
-                             "vlseg3e8.v v8, (%2)\n"
-                             "vsra.vi v14, v12, 7\n"
-                             "vsseg4e8.v v8, (%3)\n"
-                             : "=&r"(vl)
-                             : "r"(n), "r"(src), "r"(dst)
-                             : "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "memory");
+        __asm__ volatile("vsetvli %0, %1, e8, m2, ta, ma\n"
+                         "vlseg3e8.v v8, (%2)\n"
+                         "vsra.vi v14, v12, 7\n"
+                         "vsseg4e8.v v8, (%3)\n"
+                         : "=&r"(vl)
+                         : "r"(n), "r"(src), "r"(dst)
+                         : "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "memory");
     }
 }
 
@@ -411,9 +539,11 @@ static rt_size_t unpack(struct pdm_array *pa, const rt_uint8_t *wire, rt_uint32_
          * dropped on overrun; frames we discarded are already counted. */
         index = frame_index(pa, wire);
         missing = index - pa->next_index;
-        if (missing >= 0x80000000u)
-            LOG_W("frame index went back from %u to %u", pa->next_index, index);
-        else if (missing > pa->bad_run)
+        if (missing >= 0x80000000u) {
+            pa->stats.order_errors++;
+            continue;
+        }
+        if (missing > pa->bad_run)
             pa->stats.fpga_dropped += missing - pa->bad_run;
         pa->bad_run = 0;
         pa->next_index = index + 1;
@@ -469,9 +599,13 @@ static int drain(struct pdm_array *pa, rt_bool_t pulsed, rt_bool_t *rearmed)
         if (level > pa->stats.max_fifo_level)
             pa->stats.max_fifo_level = level;
         if (got) {
-            if (unpack(pa, pa->burst + PA_BURST_REPLY, got))
+            rt_uint32_t expected = pa->next_index;
+            rt_size_t queued = unpack(pa, pa->burst + PA_BURST_REPLY, got);
+            /* A full software ring is a reader overrun, not a stalled FPGA. */
+            if (pa->next_index != expected)
+                pa->last_valid_frame = rt_tick_get();
+            if (queued)
                 pdm_array_wake_readers(pa, POLLIN);
-            pa->last_frame = rt_tick_get();
             taken += got;
         }
         if (*rearmed) {
@@ -499,16 +633,16 @@ static int check_running(struct pdm_array *pa)
     rt_uint32_t flags;
     int ret;
 
-    if ((rt_tick_t)(rt_tick_get() - pa->last_frame) < rt_tick_from_millisecond(PA_STALL_MS))
+    if ((rt_tick_t)(rt_tick_get() - pa->last_valid_frame) < rt_tick_from_millisecond(PA_STALL_MS))
         return 0;
-    pa->last_frame = rt_tick_get();
     if ((ret = pdm_array_reg_read(pa, PA_REG_FLAGS, &flags)))
         return ret;
     if (!(flags & PA_FLAGS_RUN)) {
         LOG_E("the FPGA stopped capturing (reset or reconfigured)");
         return -EIO;
     }
-    return 0;
+    LOG_E("no valid PCM for %u ms (sync/CRC failures since last good frame: %u)", PA_STALL_MS, pa->bad_run);
+    return pa->bad_run ? -EBADMSG : -ETIMEDOUT;
 }
 
 static void capture_thread(void *arg)
@@ -553,11 +687,442 @@ static void free_buffers(struct pdm_array *pa)
     pa->tail = 0;
 }
 
-int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
+/* Scan during the normal 100 ms warmup. No samples are delivered, no
+ * capture thread is started, and STOP clears the temporary detector state. */
+int pdm_array_detect(struct pdm_array *pa, rt_uint32_t *mask)
 {
+    rt_uint32_t ready, lo, hi = 0;
+    int ret, stop;
+
+    if (pa->thread)
+        return -EBUSY;
+    if (!(pa->info.diag_caps & PA_DIAG_DENSITY))
+        return -ENOSYS;
+    ret = pdm_array_reg_write(pa, PA_REG_CONTROL, PA_CONTROL_RUN);
+    if (!ret) {
+        /* Three windows take 30 ms by default, at most 82 ms at 2.4 MHz. */
+        rt_thread_mdelay(60);
+        ret = pdm_array_reg_read(pa, PA_REG_DETECT_READY, &ready);
+        if (!ret && !ready) {
+            rt_thread_mdelay(30);
+            ret = pdm_array_reg_read(pa, PA_REG_DETECT_READY, &ready);
+        }
+        if (!ret && !ready)
+            ret = -ETIMEDOUT;
+        if (!ret)
+            ret = pdm_array_reg_read(pa, PA_REG_MISSING_LO, &lo);
+        if (!ret && pa->info.mics == 32)
+            ret = pdm_array_reg_read(pa, PA_REG_MISSING_HI, &hi);
+    }
+    stop = pdm_array_reg_write(pa, PA_REG_CONTROL, 0);
+    if (ret || stop)
+        return ret ? ret : stop;
+    *mask = lo | (hi << 16);
+    return 0;
+}
+
+int pdm_array_set_polarity(struct pdm_array *pa, rt_uint32_t mask)
+{
+    int ret;
+
+    if (pa->thread)
+        return -EBUSY;
+    if (pa->info.mics == 16 && mask >> 16)
+        return -EINVAL;
+    if (!(pa->info.audio_caps & PA_AUDIO_POLARITY))
+        return -ENOSYS;
+    pa->polarity_changed = RT_TRUE;
+    if ((ret = write_checked(pa, PA_REG_POLARITY_LO, mask & 0xffff)) ||
+        (pa->info.mics == 32 && (ret = write_checked(pa, PA_REG_POLARITY_HI, mask >> 16))))
+        return ret;
+    pa->polarity_changed = mask != 0;
+    return 0;
+}
+
+/* floor(sqrt(sum(x^2) / 1024) * 256), with no floating point in the kernel. */
+static uint32_t rms_q8(uint64_t energy)
+{
+    uint64_t scaled = energy << 6;
+    uint32_t root = 0;
+    for (uint32_t bit = 1u << 23; bit; bit >>= 1) {
+        uint32_t candidate = root | bit;
+        if ((uint64_t)candidate * candidate <= scaled)
+            root = candidate;
+    }
+    return root;
+}
+
+static int meter_words(struct pdm_array *pa, unsigned address, unsigned count, uint64_t *result)
+{
+    *result = 0;
+    for (unsigned i = 0; i < count; i++) {
+        rt_uint32_t value;
+        int ret = pdm_array_reg_read(pa, address + i, &value);
+        if (ret)
+            return ret;
+        *result |= (uint64_t)value << (16 * i);
+    }
+    return 0;
+}
+
+/* Called under the device lock, after STOP. No extra traffic while streaming. */
+static int read_windows(struct pdm_array *pa, struct pdm_array_meters *m)
+{
+    rt_uint32_t value, saved;
+    int ret = pdm_array_reg_read(pa, PA_REG_METRIC_CAPS, &m->metric_caps);
+    if (ret || !m->metric_caps)
+        return ret;
+    if ((m->metric_caps & PA_METRIC_DENSITY) &&
+        ((ret = pdm_array_reg_read(pa, PA_REG_PDM_EPOCH, &m->pdm_epoch)) ||
+         (ret = pdm_array_reg_read(pa, PA_REG_PDM_LENGTH, &m->pdm_length))))
+        return ret;
+    if ((m->metric_caps & PA_METRIC_PCM) && (ret = pdm_array_reg_read(pa, PA_REG_PCM_EPOCH, &m->pcm_epoch)))
+        return ret;
+    if ((ret = pdm_array_reg_read(pa, PA_REG_METER_INDEX, &saved)))
+        return ret;
+    for (unsigned i = 0; i < pa->info.mics; i++) {
+        uint64_t words;
+        if ((ret = write_checked(pa, PA_REG_METER_INDEX, i)))
+            break;
+        if (m->pdm_epoch & PA_EPOCH_VALID) {
+            if ((ret = pdm_array_reg_read(pa, PA_REG_PDM_ONES, &value)))
+                break;
+            m->pdm_ones[i] = value;
+        }
+        if (m->metric_caps & PA_METRIC_FIRST_SPIKE) {
+            if ((ret = meter_words(pa, PA_REG_FIRST_SPIKE, 2, &words)))
+                break;
+            m->first_spike[i] = words;
+        }
+        if (!(m->pcm_epoch & PA_EPOCH_VALID))
+            continue;
+        if (m->metric_caps & PA_METRIC_ENERGY) {
+            if ((ret = meter_words(pa, PA_REG_ENERGY, 3, &words)))
+                break;
+            m->rms_q8[i] = rms_q8(words);
+        }
+        if (m->metric_caps & PA_METRIC_DC) {
+            if ((ret = meter_words(pa, PA_REG_DC_SUM, 2, &words)))
+                break;
+            m->dc_q10[i] = (int32_t)(uint32_t)words;
+        }
+        if (m->metric_caps & PA_METRIC_WINDOW_SPIKES) {
+            if ((ret = pdm_array_reg_read(pa, PA_REG_WINDOW_SPIKES, &value)))
+                break;
+            m->window_spikes[i] = value;
+        }
+    }
+    int restore = write_checked(pa, PA_REG_METER_INDEX, saved);
+    return ret ? ret : restore;
+}
+
+static int restore_page(struct pdm_array *pa, rt_uint32_t saved, int ret)
+{
+    int restore = write_checked(pa, PA_REG_PAGE_SEL, saved);
+    if (restore)
+        LOG_W("failed to restore page %u: %d", saved, restore);
+    return ret ? ret : restore;
+}
+
+/* The caller holds pa->lock for the entire transaction. Even a failed
+ * select may have committed, so undo it before returning the error. */
+static int select_page(struct pdm_array *pa, rt_uint32_t page, rt_uint32_t *saved)
+{
+    int ret = pdm_array_reg_read(pa, PA_REG_PAGE_SEL, saved);
+    if (ret)
+        return ret;
+    if (*saved >= PA_PAGE_COUNT)
+        return -EPROTO;
+    ret = write_checked(pa, PA_REG_PAGE_SEL, page);
+    return ret ? restore_page(pa, *saved, ret) : 0;
+}
+
+/* Running readings are live. After STOP the optional snapshot is stable. */
+int pdm_array_get_meters(struct pdm_array *pa, struct pdm_array_meters *m)
+{
+    rt_uint32_t value;
+    int ret;
+
+    m->audio_caps = pa->info.audio_caps;
+    m->diag_caps = pa->info.diag_caps;
+    if ((m->diag_caps & PA_DIAG_SNAPSHOT) && !pa->thread &&
+        (ret = pdm_array_reg_read(pa, PA_REG_STATS_READY, &m->snapshot)))
+        return ret;
+    if ((m->diag_caps & PA_DIAG_SPIKES) && (pa->thread || m->snapshot)) {
+        rt_uint32_t page;
+        if ((ret = select_page(pa, PA_PAGE_SPIKES, &page)))
+            return ret;
+        for (unsigned i = 0; !ret && i < pa->info.mics; i++) {
+            ret = pdm_array_reg_read(pa, PA_P3_SPIKES + i, &value);
+            if (!ret)
+                m->spikes[i] = value;
+        }
+        if ((ret = restore_page(pa, page, ret)))
+            return ret;
+    }
+    if (m->diag_caps & PA_DIAG_PEAK) {
+        for (rt_uint32_t slot = 0; slot < pa->info.mics; slot++) {
+            if ((ret = pdm_array_reg_read(pa, PA_REG_PEAK + slot, &value)))
+                return ret;
+            m->peak[slot] = value;
+        }
+    }
+    if (m->audio_caps & PA_AUDIO_CLIP) {
+        if ((ret = pdm_array_reg_read(pa, PA_REG_CLIP_LO, &m->clipped)))
+            return ret;
+        if (pa->info.mics == 32) {
+            if ((ret = pdm_array_reg_read(pa, PA_REG_CLIP_HI, &value)))
+                return ret;
+            m->clipped |= value << 16;
+        }
+    }
+    if ((m->diag_caps & PA_DIAG_FIFO_PEAK) && (ret = pdm_array_reg_read(pa, PA_REG_FIFO_PEAK, &m->fifo_peak)))
+        return ret;
+    if ((m->diag_caps & PA_DIAG_DROPS) && (ret = pdm_array_reg_read(pa, PA_REG_DROP_COUNT, &m->drops)))
+        return ret;
+    return m->snapshot ? read_windows(pa, m) : 0;
+}
+
+static int flash_wait(struct pdm_array *pa)
+{
+    rt_uint32_t busy;
+    int ret;
+    for (unsigned i = 0; i < 200; i++) {
+        if ((ret = pdm_array_reg_read(pa, PA_P1_FLASH_CMD, &busy)))
+            return ret;
+        if (!busy)
+            return 0;
+        if (busy != PA_FLASH_BUSY)
+            return -EPROTO;
+        /* Avoid a full scheduler tick for each 46 us word program. */
+        if (i < 3)
+            cpu_ticks_delay_us(20);
+        else
+            rt_thread_mdelay(1);
+    }
+    return -ETIMEDOUT;
+}
+
+/* Keep selection, checked staging and the one-shot KEY/CMD pair under
+ * one device lock. A timed-out command is never retried here. */
+int pdm_array_flash_op(struct pdm_array *pa, struct pdm_array_flash *req)
+{
+    rt_uint32_t page, lo, hi;
+    int ret;
+    if (pa->thread)
+        return -EBUSY;
+    if (req->index >= 1024 || req->op < 1 || req->op > 3 || (req->op == 3 && (req->index & 511)))
+        return -EINVAL;
+    if (!(pa->info.diag_caps & PA_DIAG_USER_FLASH))
+        return -ENOSYS;
+    if ((ret = select_page(pa, PA_PAGE_FLASH, &page)))
+        return ret;
+    if ((ret = flash_wait(pa)) || (ret = write_checked(pa, PA_P1_FLASH_INDEX, req->index)))
+        goto out;
+    if (req->op == 2 && ((ret = write_checked(pa, PA_P1_FLASH_DATA_LO, req->value & 0xffff)) ||
+                         (ret = write_checked(pa, PA_P1_FLASH_DATA_HI, req->value >> 16))))
+        goto out;
+    if (req->op != 1 && (ret = pdm_array_reg_write(pa, PA_P1_FLASH_CMD, PA_FLASH_KEY)))
+        goto out;
+    if ((ret = pdm_array_reg_write(pa, PA_P1_FLASH_CMD,
+                                   req->op == 1 ? PA_FLASH_READ :
+                                   req->op == 2 ? PA_FLASH_PROGRAM : PA_FLASH_ERASE)) ||
+        (ret = flash_wait(pa)))
+        goto out;
+    if (req->op == 1) {
+        if ((ret = pdm_array_reg_read(pa, PA_P1_FLASH_DATA_LO, &lo)) || (ret = pdm_array_reg_read(pa, PA_P1_FLASH_DATA_HI, &hi)))
+            goto out;
+        req->value = lo | (hi << 16);
+    }
+out:
+    return restore_page(pa, page, ret);
+}
+
+static int set_delay(struct pdm_array *pa, const rt_uint8_t *taps)
+{
+    rt_uint32_t page;
+    int ret;
+
+    if ((ret = select_page(pa, PA_PAGE_DELAY, &page)))
+        return ret;
+    for (unsigned i = 0; !ret && i < pa->info.mics; i++)
+        ret = write_checked(pa, PA_P2_DELAY + i, taps ? taps[i] : 0);
+    return restore_page(pa, page, ret);
+}
+
+int pdm_array_get_timing(struct pdm_array *pa, struct pdm_array_timing *t)
+{
+    rt_uint32_t word;
+    int ret;
+    if (!(pa->info.diag_caps & PA_DIAG_TIMESTAMP))
+        return -ENOSYS;
+    /* Valid results are latched until START or the next live write. The
+     * device mutex excludes both while reading the separate words. */
+    if ((ret = pdm_array_reg_read(pa, PA_REG_TIME_STATUS, &t->valid)))
+        return ret;
+    if (t->valid & PA_TIME_EPOCH) {
+        for (unsigned i = 0; i < 3; i++) {
+            if ((ret = pdm_array_reg_read(pa, PA_REG_EPOCH_LO + i, &word)))
+                return ret;
+            t->epoch |= (rt_uint64_t)word << (16 * i);
+        }
+    }
+    if (t->valid & PA_TIME_APPLY) {
+        for (unsigned i = 0; i < 2; i++) {
+            if ((ret = pdm_array_reg_read(pa, PA_REG_APPLY_LO + i, &word)))
+                return ret;
+            t->apply_frame |= word << (16 * i);
+        }
+    }
+    return 0;
+}
+
+int pdm_array_set_mute(struct pdm_array *pa, rt_uint32_t mask)
+{
+    rt_uint32_t lo, hi = 0, status;
+    int ret;
+    if (!(pa->info.audio_caps & PA_AUDIO_MUTE))
+        return -ENOSYS;
+    if (!pa->thread || (pa->info.mics == 16 && (mask >> 16)))
+        return -EINVAL;
+    if ((ret = pdm_array_reg_read(pa, PA_REG_GAIN_CTRL, &status)))
+        return ret;
+    if (status & (PA_GAIN_CTRL_STAGING | PA_GAIN_CTRL_BUSY))
+        return -EBUSY;
+    if ((ret = pdm_array_reg_read(pa, PA_REG_MUTE_LO, &lo)) ||
+        (pa->info.mics == 32 && (ret = pdm_array_reg_read(pa, PA_REG_MUTE_HI, &hi))))
+        return ret;
+    /* Each word triggers a ramp. Never accept a partial two-bank change. */
+    if (hi != (mask >> 16))
+        return lo != (mask & 0xffff) ? -EINVAL : write_checked(pa, PA_REG_MUTE_HI, mask >> 16);
+    if (lo == (mask & 0xffff))
+        return -EALREADY;
+    return write_checked(pa, PA_REG_MUTE_LO, mask & 0xffff);
+}
+
+static int capture_controls(struct pdm_array *pa, const struct pdm_array_start_ext *s)
+{
+    rt_uint32_t mask = s ? s->mute_mask : 0;
+    rt_uint32_t phase = s && s->rx_phase ? s->rx_phase : PA_RX_PHASE_DEFAULT;
+    int ret;
+    if ((pa->info.audio_caps & PA_AUDIO_MUTE) &&
+        ((ret = write_checked(pa, PA_REG_MUTE_LO, mask & 0xffff)) ||
+         (pa->info.mics == 32 && (ret = write_checked(pa, PA_REG_MUTE_HI, mask >> 16)))))
+        return ret;
+    if ((pa->info.audio_caps & PA_AUDIO_LIMITER) &&
+        (ret = write_checked(pa, PA_REG_LIMIT_LEVEL, s ? s->limit_level : 0)))
+        return ret;
+    if (pa->info.audio_caps & PA_AUDIO_RX_PHASE)
+        return write_checked(pa, PA_REG_RX_PHASE, phase);
+    return 0;
+}
+
+/* A failed write may have committed. Remember the range before writing and
+ * restore it on STOP or a failed START, even without a hardware reset pin. */
+static int restore_audio(struct pdm_array *pa)
+{
+    int ret;
+
+    if ((ret = capture_controls(pa, RT_NULL)))
+        return ret;
+    if (pa->fir_changed) {
+        if ((ret = write_checked(pa, PA_REG_FIR_PROFILE, 0)))
+            return ret;
+        pa->fir_changed = RT_FALSE;
+    }
+    if (pa->spike_changed) {
+        if ((ret = write_checked(pa, PA_REG_SPIKE_THRESHOLD, PA_SPIKE_THRESHOLD_DEFAULT)))
+            return ret;
+        pa->spike_changed = RT_FALSE;
+    }
+    if (pa->delay_changed) {
+        if ((ret = set_delay(pa, RT_NULL)))
+            return ret;
+        pa->delay_changed = RT_FALSE;
+    }
+    while (pa->map_count) {
+        rt_uint32_t mic = pa->map_count - 1;
+
+        if ((ret = write_checked(pa, PA_REG_CH_MAP + mic, mic)))
+            return ret;
+        pa->map_count--;
+    }
+    if (pa->dc_changed) {
+        if ((ret = write_checked(pa, PA_REG_DC_MODE, 0)))
+            return ret;
+        pa->dc_changed = RT_FALSE;
+    }
+    return 0;
+}
+
+static int stop_source(struct pdm_array *pa)
+{
+    int ret = pdm_array_reg_write(pa, PA_REG_CONTROL, 0);
+    if (ret) {
+        /* A lost reply may hide a successful STOP. Do not change live
+         * mute or write stopped-only registers until RUN is clear. */
+        rt_uint32_t control;
+        LOG_W("STOP write failed: %d", ret);
+        if (pdm_array_reg_read(pa, PA_REG_CONTROL, &control) || control) {
+            pa->cleanup_pending = RT_TRUE;
+            return ret;
+        }
+    }
+
+    int restore = restore_audio(pa);
+    pa->cleanup_pending = restore != 0;
+    if (restore)
+        LOG_W("failed to restore capture settings: %d", restore);
+    return ret ? ret : restore;
+}
+
+static int start_source(struct pdm_array *pa, const struct pdm_array_start_ext *s, rt_bool_t delayed)
+{
+    int ret;
+
+    if ((ret = restore_audio(pa)))
+        return ret;
+    pa->cleanup_pending = RT_FALSE;
+    if ((s->mute_mask || s->limit_level || s->rx_phase) && (ret = capture_controls(pa, s)))
+        return ret;
+    if (s->test && (ret = write_checked(pa, PA_REG_TEST_MODE, s->test)))
+        return ret;
+    if (s->spike_set) {
+        pa->spike_changed = RT_TRUE;
+        if ((ret = write_checked(pa, PA_REG_SPIKE_THRESHOLD, s->spike_threshold)))
+            return ret;
+    }
+    if (s->fir_profile) {
+        pa->fir_changed = RT_TRUE;
+        if ((ret = write_checked(pa, PA_REG_FIR_PROFILE, s->fir_profile)))
+            return ret;
+    }
+    if (delayed) {
+        pa->delay_changed = RT_TRUE;
+        if ((ret = set_delay(pa, s->delay)))
+            return ret;
+    }
+    if (s->dc_mode) {
+        pa->dc_changed = RT_TRUE;
+        if ((ret = write_checked(pa, PA_REG_DC_MODE, s->dc_mode)))
+            return ret;
+    }
+    for (rt_uint32_t i = 0; i < s->map_count; i++) {
+        pa->map_count = i + 1;
+        if ((ret = write_checked(pa, PA_REG_CH_MAP + i, s->map[i])))
+            return ret;
+    }
+    return write_checked(pa, PA_REG_CONTROL, PA_CONTROL_RUN);
+}
+
+int pdm_array_start(struct pdm_array *pa, struct pdm_array_start_ext *start)
+{
+    struct pdm_array_params *params = &start->params;
+    rt_uint32_t test = start->test, seen = 0;
+    rt_bool_t delayed = RT_FALSE;
     const struct pdm_array_info *info = &pa->info;
     rt_uint32_t all = info->mics == 32 ? 0xffffffffu : 0xffffu;
-    rt_uint32_t code, mask, word, wire_word, depth = info->fifo_depth;
+    rt_uint32_t code, mask, word, wire_word, word_bytes, depth = info->fifo_depth;
     rt_uint32_t watermark, margin, wait_frames, wire_bytes, frame_bytes, channels;
     rt_uint64_t wait, fill;
     rt_size_t ring_frames;
@@ -574,10 +1139,45 @@ int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
         params->format >= ARRAY_LEN(formats) || (params->channel_mask & ~all) || params->watermark > depth)
         return -EINVAL;
     mask = params->channel_mask ? params->channel_mask : all;
+    rt_uint32_t phase = start->rx_phase;
+    if ((start->mute_mask & ~all) || start->limit_level > 32767 ||
+        (phase && ((phase >> 4) < 5 || (phase >> 4) > 9 || (phase & 15) < 5 || (phase & 15) > 9)))
+        return -EINVAL;
+    if (start->dc_mode > 3 || start->map_count > info->mics || start->fir_profile > 3 ||
+        start->spike_set > 1 || start->spike_threshold > 32768)
+        return -EINVAL;
+    for (unsigned i = 0; i < ARRAY_LEN(start->delay); i++) {
+        if (start->delay[i] > 63 || (i >= info->mics && start->delay[i]))
+            return -EINVAL;
+        if (start->delay[i])
+            delayed = RT_TRUE;
+    }
+    for (rt_uint32_t i = 0; i < start->map_count; i++) {
+        rt_uint32_t source = start->map[i];
+
+        if (source >= start->map_count || (seen & (1u << source)))
+            return -EINVAL;
+        seen |= 1u << source;
+    }
+    if (test > 4 && ((test & 0xff) != 5 || (test >> 8) >= info->mics))
+        return -EINVAL;
     channels = (rt_uint32_t)__builtin_popcount(mask);
     word = formats[params->format].word_bytes;
     wire_word = formats[params->format].wire_bytes;
     wire_bytes = PA_FRAME_HEADER + wire_word * channels + PA_FRAME_CRC;
+    if ((test && !(info->diag_caps & PA_DIAG_TEST_MODE)) ||
+        (start->spike_set && !(info->diag_caps & PA_DIAG_SPIKES)) ||
+        (start->dc_mode && !(info->audio_caps & PA_AUDIO_DC)) ||
+        (start->map_count && !(info->audio_caps & PA_AUDIO_CH_MAP)) ||
+        (delayed && !(info->audio_caps & PA_AUDIO_DELAY)) ||
+        (start->fir_profile && !(info->audio_caps & PA_AUDIO_FIR_PROFILE)) ||
+        (start->mute_mask && !(info->audio_caps & PA_AUDIO_MUTE)) ||
+        (start->limit_level && !(info->audio_caps & PA_AUDIO_LIMITER)) ||
+        (phase && !(info->audio_caps & PA_AUDIO_RX_PHASE)) ||
+        (mask != all && !(info->audio_caps & PA_AUDIO_MASK)) ||
+        !(info->format_mask & (formats[params->format].code >> 1)) ||
+        (params->watermark && !(info->audio_caps & PA_AUDIO_IRQ)))
+        return -ENOSYS;
 
     /* With FIFO_IRQ, the FPGA pulses at the watermark. The default is
      * half the FIFO, lowered where that leaves less than two ticks'
@@ -594,7 +1194,7 @@ int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
      * whole ticks an empty FIFO takes to fill: it may then beat the
      * pulse, but from a drained FIFO it does not let the FIFO overflow.
      * Without FIFO_IRQ, poll four times per fill, rounding down. */
-    if (pa->irq_pin < 0)
+    if (pa->irq_pin < 0 || !(info->audio_caps & PA_AUDIO_IRQ))
         watermark = 0;
     else if (params->watermark)
         watermark = params->watermark;
@@ -614,23 +1214,24 @@ int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
     pa->wait_ticks = wait ? (rt_tick_t)wait : 1;
 
     /* Configure while stopped. */
-    if ((ret = pdm_array_reg_write(pa, PA_REG_CONTROL, 0)) ||
-        (ret = pdm_array_reg_write(pa, PA_REG_RATE, code)) ||
-        (ret = pdm_array_reg_write(pa, PA_REG_PCM_FORMAT, formats[params->format].code)) ||
-        (ret = pdm_array_reg_write(pa, PA_REG_MIC_ENABLE_LO, mask & 0xffff)) ||
-        (info->mics == 32 && (ret = pdm_array_reg_write(pa, PA_REG_MIC_ENABLE_HI, mask >> 16))) ||
-        (ret = pdm_array_reg_write(pa, PA_REG_IRQ_WATERMARK, watermark)) ||
+    if ((ret = write_checked(pa, PA_REG_CONTROL, 0)) ||
+        (ret = write_checked(pa, PA_REG_RATE, code)) ||
+        (ret = write_checked(pa, PA_REG_PCM_FORMAT, formats[params->format].code)) ||
+        ((info->audio_caps & PA_AUDIO_MASK) &&
+         ((ret = write_checked(pa, PA_REG_MIC_ENABLE_LO, mask & 0xffff)) ||
+          (info->mics == 32 && (ret = write_checked(pa, PA_REG_MIC_ENABLE_HI, mask >> 16))))) ||
+        ((info->audio_caps & PA_AUDIO_IRQ) && (ret = write_checked(pa, PA_REG_IRQ_WATERMARK, watermark))) ||
+        (ret = pdm_array_reg_read(pa, PA_REG_WORD_BYTES, &word_bytes)) ||
         (ret = pdm_array_reg_read(pa, PA_REG_FRAME_BYTES, &frame_bytes)))
         return ret;
-    if (frame_bytes != wire_bytes) {
-        LOG_E("FPGA frame is %u bytes, expected %u", frame_bytes, wire_bytes);
+    if (word_bytes != wire_word || frame_bytes != wire_bytes || frame_bytes > PA_MAX_FRAME_BYTES) {
+        LOG_E("FPGA word/frame %u/%u bytes, expected %u/%u", word_bytes, frame_bytes, wire_word, wire_bytes);
         return -EPROTO;
     }
 
     pa->word_bytes = word;
     pa->wire_word = wire_word;
     pa->wire_bytes = wire_bytes;
-    pa->format = params->format;
     pa->watermark = watermark;
     pa->channels = channels;
     pa->frame_bytes = channels * word;
@@ -675,9 +1276,9 @@ int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
     rt_sem_control(&pa->exited, RT_IPC_CMD_RESET, 0);
     rt_mutex_release(&pa->read_lock);
 
-    if ((ret = pdm_array_reg_write(pa, PA_REG_CONTROL, PA_CONTROL_RUN))) {
+    if ((ret = start_source(pa, start, delayed))) {
         /* A timed-out write may still have committed. */
-        pdm_array_reg_write(pa, PA_REG_CONTROL, 0);
+        stop_source(pa);
         pa->running = 0;
         rt_thread_delete(thread);
         /* A reader that came in since running was set waits for frames
@@ -689,9 +1290,9 @@ int pdm_array_start(struct pdm_array *pa, struct pdm_array_params *params)
         return ret;
     }
     /* The first frame follows a 100 ms filter warmup. */
-    pa->last_frame = rt_tick_get();
+    pa->last_valid_frame = rt_tick_get();
     pa->thread = thread;
-    if (pa->irq_pin >= 0)
+    if (pa->watermark)
         kd_pin_irq_enable(pa->irq_pin, RT_TRUE);
     rt_thread_startup(thread);
 
@@ -707,14 +1308,14 @@ int pdm_array_stop(struct pdm_array *pa)
     int ret;
 
     if (!pa->thread)
-        return 0;
+        return pa->cleanup_pending ? stop_source(pa) : 0;
     pa->running = 0;
-    if (pa->irq_pin >= 0)
+    if (pa->watermark)
         kd_pin_irq_enable(pa->irq_pin, RT_FALSE);
     rt_sem_release(&pa->wake);
     rt_sem_take(&pa->exited, RT_WAITING_FOREVER);
     pa->thread = RT_NULL;
-    ret = pdm_array_reg_write(pa, PA_REG_CONTROL, 0);
+    ret = stop_source(pa);
 
     /* Wake a blocked reader, and wait for it to leave before freeing. */
     pdm_array_wake_readers(pa, POLLHUP);

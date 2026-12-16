@@ -169,16 +169,17 @@ menu "Board Configuration"
         range -1 63
         default -1
         help
-            GPIO wired to the FPGA's active-high FIFO_IRQ. Without it the
-            capture thread polls the FIFO four times per FIFO fill time.
+            GPIO wired to the FPGA's active-high FIFO_IRQ (J5-10, FPGA
+            pin 30). Without it the capture thread polls the FIFO four
+            times per FIFO fill time.
 
     config BSP_PDM_ARRAY_RESET_PIN
         int "PDM array host reset GPIO (-1: none)"
         range -1 63
         default -1
         help
-            GPIO wired to the FPGA's active-low host_reset_n (J5-2, FPGA
-            pin 37). The driver holds it high and pulses it low for 20 us
+            GPIO wired to the FPGA's active-low host_reset_n (J5-11, FPGA
+            pin 33). The driver holds it high and pulses it low for 20 us
             each time the device is opened, so every session starts from a
             reset FPGA.
 
