@@ -362,7 +362,7 @@ static void uvc_profile_reset(void)
     rt_hw_interrupt_enable(level);
 }
 
-#ifdef CHERRY_USB_HOST_UVC_DIAGNOSTIC_CMDS
+#ifdef RT_USING_MSH
 static void uvc_profile_set_enabled(rt_bool_t enable)
 {
     if (enable) {
@@ -1320,7 +1320,7 @@ static struct uvc_slot *uvc_slot_find(struct usbh_video *video)
     return RT_NULL;
 }
 
-#ifdef CHERRY_USB_HOST_UVC_DIAGNOSTIC_CMDS
+#ifdef RT_USING_MSH
 static int uvc_host_formats_cmd(int argc, char **argv)
 {
     rt_bool_t found = RT_FALSE;

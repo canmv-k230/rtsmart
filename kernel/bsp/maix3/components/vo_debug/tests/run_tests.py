@@ -17,7 +17,7 @@ def main():
             (build / header).write_text("")
         cc = os.environ.get("HOST_CC", "cc")
         common = [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-I", str(build)]
-        subprocess.run(common + ["-DRT_USING_VO_DEBUG", "-fsanitize=address,undefined", "-g",
+        subprocess.run(common + ["-DRT_USING_MSH", "-fsanitize=address,undefined", "-g",
                                 str(TEST_DIR / "test_vo_debug.c"), "-o", str(build / "test")], check=True)
         subprocess.run([str(build / "test")], check=True)
         subprocess.run([str(build / "test"), "--interactive"], input=(

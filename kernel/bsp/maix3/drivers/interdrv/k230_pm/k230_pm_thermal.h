@@ -59,7 +59,7 @@ static inline void k230_pm_thermal_config(struct k230_thermal_config *config)
 
 void k230_pm_thermal_notify(void);
 void k230_pm_thermal_clock_changed(void);
-#if defined(RT_USING_MSH) && defined(K230_PM_CMD)
+#ifdef RT_USING_MSH
 #include "k230_pm_thermal_regulator.h"
 
 struct k230_thermal_status {

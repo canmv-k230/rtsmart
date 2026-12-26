@@ -1,9 +1,10 @@
+#include <rtthread.h>
+#ifdef RT_USING_MSH
 #include <dfs.h>
 #include <dfs_file.h>
 #include <dfs_private.h>
 #include <unistd.h>
 
-#include <rtthread.h>
 #include "usb_osal.h"
 
 #define SERIAL_MONITOR_MAX (4)
@@ -321,8 +322,11 @@ static int decode_wr_data(const char *data, char *buf, int buf_len, bool *has_li
                 int lo;
 
                 hi = hex_to_val(data[src + 1]);
+                if (hi < 0) {
+                    return -RT_ERROR;
+                }
                 lo = hex_to_val(data[src + 2]);
-                if ((hi < 0) || (lo < 0)) {
+                if (lo < 0) {
                     return -RT_ERROR;
                 }
 
@@ -459,10 +463,10 @@ int cmd_wr(int argc, char **argv)
 
     if (argc != 3)
     {
-        rt_kprintf("Usage: wr /dev/ttyUSB1 [data]\\n");
-        rt_kprintf("       wr [data]    # use selected reader from rd\\n");
-        rt_kprintf("       escapes: \\\\r \\\\n \\\\t \\\\xNN\\n");
-        return 0;
+        rt_kprintf("Usage: wr /dev/ttyUSB1 <data>\n");
+        rt_kprintf("       wr <data>    # use selected reader from rd\n");
+        rt_kprintf("       escapes: \\r \\n \\t \\xNN\n");
+        return -RT_EINVAL;
     }
 
     wr(argv[1], argv[2]);
@@ -470,4 +474,5 @@ int cmd_wr(int argc, char **argv)
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_wr, wr, wr /dev/ttyUSB1 [data]);
+#endif
 

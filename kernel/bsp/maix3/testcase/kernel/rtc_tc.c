@@ -75,7 +75,9 @@ static int rtc_sample(void)
     rt_device_close(device);
     return ret;
 }
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT(rtc_sample, rtc sample);
+#endif
 
 
 void user_alarm_callback(void)
@@ -136,7 +138,9 @@ static int alarm_sample(void)
     // rt_device_close(dev);
     // return ret;
 }
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT(alarm_sample,alarm sample);
+#endif
 
 
 static int rtc_interface_sample(void)
@@ -189,7 +193,9 @@ static int rtc_interface_sample(void)
     rt_device_close(device);
     return ret;
 }
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT(rtc_interface_sample,alarm sample);
+#endif
 
 
 

@@ -1,6 +1,6 @@
 #include <rtthread.h>
 
-#ifdef RT_USING_VO_DEBUG
+#ifdef RT_USING_MSH
 
 #include <rthw.h>
 #include <ctype.h>
@@ -506,4 +506,4 @@ int vo_debug(int argc, char **argv)
 MSH_CMD_EXPORT(vo_debug, Debug VO registers and dump layer buffers);
 MSH_CMD_EXPORT_ALIAS(vo_debug, canmv_vo_debug, Alias for vo_debug);
 
-#endif /* RT_USING_VO_DEBUG */
+#endif /* RT_USING_MSH */

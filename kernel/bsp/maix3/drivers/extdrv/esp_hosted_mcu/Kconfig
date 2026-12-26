@@ -157,8 +157,7 @@ menuconfig RT_USING_ESP_HOSTED_MCU
                 depends on RT_USING_FINSH && FINSH_USING_MSH
                 default n
                 help
-                    Collect SPI transfer timing and transport counters and
-                    provide the esp_spi_hd_stats shell command. Leave this
+                    Collect SPI transfer timing and transport counters. Leave this
                     disabled in production to avoid measurement overhead.
 
         endif

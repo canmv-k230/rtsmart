@@ -30,10 +30,12 @@
 #include "mmu.h"
 #include <riscv_io.h>
 
-#if defined(RT_USING_MSH) && defined(RT_I2C_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 #include <stdlib.h>
 #include <string.h>
+#ifdef RT_USING_FPIOA
 #include "drv_fpioa.h"
+#endif
 #endif
 
 #include <rtdevice.h>
@@ -162,7 +164,7 @@ int rt_hw_i2c_init(void)
 }
 INIT_DEVICE_EXPORT(rt_hw_i2c_init);
 
-#if defined(RT_USING_MSH) && defined(RT_I2C_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 static struct rt_i2c_bus_device *i2c_get_bus(const char *arg)
 {
     char *end = RT_NULL;
@@ -178,6 +180,7 @@ static struct rt_i2c_bus_device *i2c_get_bus(const char *arg)
     return rt_i2c_bus_device_find(arg);
 }
 
+#ifdef RT_USING_FPIOA
 static int i2c_bus_id_from_name(const char *name)
 {
     unsigned long id;
@@ -228,6 +231,13 @@ static rt_err_t i2c_check_fpioa(const char *bus_name)
 
     return RT_EOK;
 }
+#else
+static rt_err_t i2c_check_fpioa(const char *bus_name)
+{
+    (void)bus_name;
+    return RT_EOK;
+}
+#endif
 
 static void i2c_transfer_help(void)
 {

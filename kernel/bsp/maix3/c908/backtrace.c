@@ -91,6 +91,7 @@ static int rt_hw_backtrace_init(void)
 }
 INIT_BOARD_EXPORT(rt_hw_backtrace_init);
 
+#ifdef RT_USING_MSH
 static void backtrace_test(int args, char *argv[])
 {
     int *p = (void *)-1;
@@ -123,6 +124,7 @@ static void backtrace_test(int args, char *argv[])
     }
 }
 MSH_CMD_EXPORT(backtrace_test, backtrace test case);
+#endif
 
 extern struct rt_thread *rt_current_thread;
 

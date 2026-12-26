@@ -338,7 +338,9 @@ void rt_hw_cpu_reset(void)
     sysctl_boot_reset_soc();
     while(1);
 }
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT_ALIAS(rt_hw_cpu_reset, reboot, reset machine);
+#endif
 
 void reboot_to_upgrade(void)
 {
@@ -356,7 +358,9 @@ void reboot_to_upgrade(void)
 
     rt_hw_cpu_reset();
 }
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT_ALIAS(reboot_to_upgrade, reboot_to_upgrade, reboot to upgrade mode);
+#endif
 
 #ifdef RT_USING_ULOG
 #include <ulog.h>

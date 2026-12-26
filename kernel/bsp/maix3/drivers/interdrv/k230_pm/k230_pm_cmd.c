@@ -6,7 +6,7 @@
 
 #include <rtthread.h>
 
-#if defined(RT_USING_MSH) && defined(K230_PM_CMD)
+#ifdef RT_USING_MSH
 
 #include "k230_pm.h"
 #ifdef K230_PM_DVFS
@@ -572,4 +572,4 @@ MSH_CMD_EXPORT(k230_pm_thermal_dump, dump K230 thermal samples health and verifi
 #undef K230_THERMAL_BACKEND_NAME
 #endif
 
-#endif /* RT_USING_MSH && K230_PM_CMD */
+#endif /* RT_USING_MSH */

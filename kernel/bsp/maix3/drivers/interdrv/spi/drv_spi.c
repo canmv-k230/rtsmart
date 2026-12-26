@@ -1615,7 +1615,7 @@ static void dw_spi_set_soft_cs(struct rt_qspi_configuration* cfg, rt_bool_t asse
     kd_pin_write(cs_pin, asserted == active_high ? GPIO_PV_HIGH : GPIO_PV_LOW);
 }
 
-#if defined(RT_USING_MSH) && defined(RT_SPI1_ENABLE_LOOPBACK_TEST)
+#if defined(RT_USING_MSH) && defined(RT_USING_SPI1)
 #define SPI1_LOOPBACK_PIN_COUNT 4
 #define SPI1_LOOPBACK_MAX_SIZE  1024
 

@@ -436,7 +436,7 @@ int rt_pm_run_enter(rt_uint8_t mode)
     if (_pm_init_flag == 0)
         return -RT_EIO;
 
-    if (mode > PM_RUN_MODE_MAX)
+    if (mode >= PM_RUN_MODE_MAX)
         return -RT_EINVAL;
 
     level = rt_hw_interrupt_disable();
@@ -519,47 +519,54 @@ void rt_system_pm_init(const struct rt_pm_ops *ops,
     _pm_init_flag = 1;
 }
 
-#ifdef RT_USING_FINSH
+#ifdef FINSH_USING_MSH
 #include <finsh.h>
-
-#include <stdlib.h>
+#include <msh.h>
 
 static const char *_pm_sleep_str[] = PM_SLEEP_MODE_NAMES;
 static const char *_pm_run_str[] = PM_RUN_MODE_NAMES;
 
-static void rt_pm_release_mode(int argc, char **argv)
+static int pm_mode_arg(int argc, char **argv, rt_uint32_t limit)
 {
-    int mode = 0;
-    if (argc >= 2)
-    {
-        mode = atoi(argv[1]);
-    }
+    rt_uint32_t mode;
 
+    if (argc != 2 || !msh_parse_u32(argv[1], &mode) || mode >= limit)
+    {
+        rt_kprintf("Usage: %s <0..%u>\n", argv[0], limit - 1);
+        return -RT_EINVAL;
+    }
+    if (!_pm_init_flag)
+    {
+        rt_kprintf("PM not initialized\n");
+        return -RT_EIO;
+    }
+    return (int)mode;
+}
+
+static int rt_pm_release_mode(int argc, char **argv)
+{
+    int mode = pm_mode_arg(argc, argv, PM_SLEEP_MODE_MAX);
+    if (mode < 0)
+        return mode;
     rt_pm_release(mode);
+    return RT_EOK;
 }
 MSH_CMD_EXPORT_ALIAS(rt_pm_release_mode, pm_release, release power management mode);
 
-static void rt_pm_request_mode(int argc, char **argv)
+static int rt_pm_request_mode(int argc, char **argv)
 {
-    int mode = 0;
-    if (argc >= 2)
-    {
-        mode = atoi(argv[1]);
-    }
-
+    int mode = pm_mode_arg(argc, argv, PM_SLEEP_MODE_MAX);
+    if (mode < 0)
+        return mode;
     rt_pm_request(mode);
+    return RT_EOK;
 }
 MSH_CMD_EXPORT_ALIAS(rt_pm_request_mode, pm_request, request power management mode);
 
-static void rt_pm_run_mode_switch(int argc, char **argv)
+static int rt_pm_run_mode_switch(int argc, char **argv)
 {
-    int mode = 0;
-    if (argc >= 2)
-    {
-        mode = atoi(argv[1]);
-    }
-
-    rt_pm_run_enter(mode);
+    int mode = pm_mode_arg(argc, argv, PM_RUN_MODE_MAX);
+    return mode < 0 ? mode : rt_pm_run_enter(mode);
 }
 MSH_CMD_EXPORT_ALIAS(rt_pm_run_mode_switch, pm_run, switch power management run mode);
 
@@ -570,6 +577,11 @@ static void rt_pm_dump_status(void)
 
     pm = &_pm;
 
+    if (!_pm_init_flag)
+    {
+        rt_kprintf("PM not initialized\n");
+        return;
+    }
     rt_kprintf("| Power Management Mode | Counter | Timer |\n");
     rt_kprintf("+-----------------------+---------+-------+\n");
     for (index = 0; index < PM_SLEEP_MODE_MAX; index ++)

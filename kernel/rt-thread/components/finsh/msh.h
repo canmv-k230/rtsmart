@@ -14,6 +14,7 @@
 #include <rtthread.h>
 
 int msh_exec(char *cmd, rt_size_t length);
+rt_bool_t msh_parse_u32(const char *arg, rt_uint32_t *value);
 void msh_auto_complete(char *prefix);
 
 int msh_exec_module(const char *cmd_line, int size);

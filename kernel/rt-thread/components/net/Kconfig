@@ -66,18 +66,6 @@ config RT_USING_NETDEV
 
     if RT_USING_NETDEV
 
-        config NETDEV_USING_IFCONFIG
-            bool "Enable ifconfig features"
-            default y
-
-        config NETDEV_USING_PING
-            bool "Enable ping features"
-            default y
-
-        config NETDEV_USING_NETSTAT
-            bool "Enable netstat features"
-            default y
-
         config NETDEV_USING_AUTO_DEFAULT
             bool "Enable default netdev automatic change features"
             default y
@@ -399,7 +387,6 @@ config RT_USING_LWIP
         config RT_LWIP_USING_PING
             bool "Enable ping features"
             default y
-            select NETDEV_USING_PING
             select RT_LWIP_ICMP
             select RT_LWIP_RAW
 

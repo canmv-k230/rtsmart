@@ -1055,7 +1055,9 @@ void rtlink_status(void)
         rt_kprintf("status NULL, please check the initialization status!\n");
     }
 }
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT(rtlink_status, Display RTLINK status);
+#endif
 
 /**
  * rtlink deinit the interface
@@ -1082,7 +1084,9 @@ rt_err_t rt_link_deinit(void)
     rt_exit_critical();
     return RT_EOK;
 }
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT(rt_link_deinit, rt link deinit);
+#endif
 
 /**
  * rtlink initializes the interface, usually automatically.
@@ -1154,7 +1158,9 @@ __exit:
 #ifdef RT_LINK_AUTO_INIT
     INIT_ENV_EXPORT(rt_link_init);
 #endif
+#ifdef RT_USING_MSH
 MSH_CMD_EXPORT(rt_link_init, rt link init);
+#endif
 
 /**
  * rtlink service attach

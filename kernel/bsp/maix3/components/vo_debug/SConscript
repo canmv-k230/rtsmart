@@ -3,7 +3,7 @@
 from building import *
 
 src     = Glob('*.c')
-group = DefineGroup('vo_debug', src, depend = ['RT_USING_VO_DEBUG'])
+group = DefineGroup('vo_debug', src, depend = ['RT_USING_MSH', 'RT_USING_POSIX', 'ARCH_MM_MMU'])
 
 objs = [group]
 

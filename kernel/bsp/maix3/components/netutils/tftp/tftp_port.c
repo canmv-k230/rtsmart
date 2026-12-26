@@ -62,6 +62,7 @@ RT_WEAK void tftp_file_close(void *handle)
     close((int)handle);
 }
 
+#ifdef RT_USING_MSH
 static struct tftp_server *server;
 
 static void tftp_server_thread(void *param)
@@ -256,3 +257,4 @@ _help:
     return -1;
 }
 MSH_CMD_EXPORT_ALIAS(_tftp_msh, tftp, tftp);
+#endif

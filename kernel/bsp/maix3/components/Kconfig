@@ -281,14 +281,6 @@ menu "Components Configuration"
                         depends on CHERRY_USB_DEVICE_FUNC_HID || CHERRY_USB_DEVICE_FUNC_HID_CDC_MTP
                         help
                           The RT-Thread device name for the HID Serial adapter (default: ttyHS0).
-
-                    config CHERRY_USB_DEVICE_FUNC_HID_DEBUG
-                        bool "Enable HID Serial Debug MSH Commands"
-                        default n
-                        depends on CHERRY_USB_DEVICE_FUNC_HID || CHERRY_USB_DEVICE_FUNC_HID_CDC_MTP
-                        help
-                          Enable hid_rd and hid_wr command in MSH to read/write HID serial device.
-
                 endif
 
             menuconfig ENABLE_CHERRY_USB_HOST
@@ -296,14 +288,6 @@ menu "Components Configuration"
                 default n
 
                 if ENABLE_CHERRY_USB_HOST
-
-                    config CHERRY_USB_HOST_ENABLE_BUILTIN_CMD
-                        bool "Enable CherryUSB host shell commands"
-                        depends on RT_USING_MSH
-                        default y
-                        help
-                            Enable lsusb and other built-in CherryUSB host
-                            diagnostic commands in MSH.
 
                     config CHERRY_USB_K230_HOST_COMPDISTUNE
                         int "K230 host PHY disconnect threshold override"
@@ -385,17 +369,6 @@ menu "Components Configuration"
                                 menuconfig CHERRY_USB_HOST_ENABLE_CLASS_UVC
                                     bool "Enable UVC"
                                     default n
-
-                                    if CHERRY_USB_HOST_ENABLE_CLASS_UVC
-                                        config CHERRY_USB_HOST_UVC_DIAGNOSTIC_CMDS
-                                            bool "Enable UVC diagnostic shell commands"
-                                            depends on CHERRY_USB_HOST_ENABLE_BUILTIN_CMD
-                                            default y
-                                            help
-                                                Export uvc_host_formats and the
-                                                uvc_host_profile, uvc_host_profile_dump,
-                                                and uvc_host_profile_reset commands to MSH.
-                                    endif
                             endif
 
                             config CHERRY_USB_HOST_ENABLE_CLASS_CDC_ACM
@@ -419,7 +392,6 @@ menu "Components Configuration"
                                     config CHERRY_USB_HOST_ENABLE_CLASS_SERIAL_EC200M
                                     bool "Enable serial EC200M/A7680C or Other Compatible"
                                     default y
-
                                 endif
 
                             menuconfig CHERRY_USB_HOST_ENABLE_CLASS_NET_RTL8152
@@ -449,13 +421,11 @@ menu "Components Configuration"
                                             investigating link negotiation.
 
                                     config CHERRY_USB_RTL8152_STATS
-                                        bool "Enable RTL8152 statistics shell command"
+                                        bool "Collect RTL8152 statistics"
                                         depends on RT_USING_MSH
                                         default n
                                         help
-                                            Collect software counters and export rtl8152_stats
-                                            (and rtl8152_stats reset) for RTL8152/SR9900 debugging.
-                                            The command reads cached state, not PHY registers.
+                                            Collect software counters for RTL8152/SR9900 debugging.
 
                                     config CHERRY_USB_RTL8152_DEBUG
                                         bool "Enable RTL8152 startup and PHY diagnostics"
@@ -507,10 +477,6 @@ menu "Components Configuration"
                         endif
         endif
 
-    config RT_USING_DEVMEM2
-        bool "Enable devmem2"
-        def_bool y
-
     config RT_USING_USAGE
         bool "Enable CPU usage"
         def_bool y
@@ -522,16 +488,6 @@ menu "Components Configuration"
     config ENABLE_CANMV_MISC_DEV
         bool "Enable misc Device for CanMV"
         default n
-
-    config RT_USING_VO_DEBUG
-        bool "Enable VO debug shell command"
-        depends on RT_USING_MSH && RT_USING_POSIX && ARCH_MM_MMU
-        default n
-        help
-            Export vo_debug to inspect VO registers, toggle layer mixer
-            enable bits, and dump physical frame buffers to files. Supports
-            hardware video layers 1 through 3 and OSD layers 0 through 7.
-            Register changes bypass MPP state and may be overwritten by it.
 
     source "components/netutils/Kconfig"
 

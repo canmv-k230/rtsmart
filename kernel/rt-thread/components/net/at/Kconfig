@@ -65,11 +65,6 @@ if RT_USING_AT
 
     if AT_USING_SERVER || AT_USING_CLIENT
 
-        config AT_USING_CLI
-            bool "Enable CLI(Command-Line Interface) for AT commands"
-            default y
-            depends on FINSH_USING_MSH
-
        config AT_PRINT_RAW_CMD
             bool "Enable print RAW format AT command communication data"
             default n

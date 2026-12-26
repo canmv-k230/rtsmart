@@ -67,7 +67,7 @@ static const uint8_t g_usbd_hid_serial_report_desc[CANMV_USB_HID_REPORT_DESC_SIZ
     0xc0,
 };
 
-#ifdef CHERRY_USB_DEVICE_FUNC_HID_DEBUG
+#ifdef RT_USING_MSH
 
 #define HID_SERIAL_DEBUG_READ_LEN     150
 
@@ -211,7 +211,7 @@ int cmd_hid_wr(int argc, char **argv)
 }
 MSH_CMD_EXPORT_ALIAS(cmd_hid_wr, hid_wr, write data to hid serial device);
 
-#endif /* CHERRY_USB_DEVICE_FUNC_HID_DEBUG */
+#endif /* RT_USING_MSH */
 
 static void hid_serial_start_read(struct hid_serial_device *hid)
 {

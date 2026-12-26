@@ -303,7 +303,7 @@ static int regulator_core_init(void)
  * reads; before the SD/MMC hosts (3.200), which look up their supplies. */
 INIT_DEVICE_EXPORT_SEQ(regulator_core_init, 100);
 
-#if defined(RT_USING_MSH) && defined(RT_REGULATOR_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 static void regulator_show(struct regulator_dev *reg)
 {
     const struct regulator_config *cfg = reg->config;

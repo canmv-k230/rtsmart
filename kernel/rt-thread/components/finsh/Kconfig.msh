@@ -1,0 +1,457 @@
+menuconfig MSH_USING_BUILT_IN_COMMANDS
+    bool "Built-in MSH commands"
+    depends on RT_USING_MSH && FINSH_USING_SYMTAB
+    default y
+    help
+        Select commands by their shell names. Disabling a command does
+        not disable the underlying device or service. For a new command
+        named foo, add MSH_CMD_FOO to the corresponding Kconfig.msh.
+
+if MSH_USING_BUILT_IN_COMMANDS
+
+menu "System and shell"
+
+config MSH_CMD_HELP
+    bool "help"
+    default y
+
+config MSH_CMD_CLEAR
+    bool "clear"
+    default y
+
+config MSH_CMD_VERSION
+    bool "version"
+    default y
+
+config MSH_CMD_DATE
+    bool "date"
+    depends on RT_USING_RTC
+    default y
+
+config MSH_CMD_SET
+    bool "set"
+    depends on RT_USING_LIBC
+    default y
+
+config MSH_CMD_LIST_DEVICE
+    bool "list_device"
+    depends on RT_USING_DEVICE
+    default y
+
+endmenu
+
+menu "Files and storage"
+
+if RT_USING_DFS
+
+config MSH_CMD_LS
+    bool "ls"
+    default y
+
+config MSH_CMD_CD
+    bool "cd"
+    depends on DFS_USING_WORKDIR
+    default y
+
+config MSH_CMD_PWD
+    bool "pwd"
+    depends on DFS_USING_WORKDIR
+    default y
+
+config MSH_CMD_CAT
+    bool "cat"
+    default y
+
+config MSH_CMD_ECHO
+    bool "echo"
+    default y
+
+config MSH_CMD_CP
+    bool "cp"
+    default y
+
+config MSH_CMD_MV
+    bool "mv"
+    default y
+
+config MSH_CMD_MKDIR
+    bool "mkdir"
+    default y
+
+config MSH_CMD_RM
+    bool "rm"
+    default y
+
+config MSH_CMD_DF
+    bool "df"
+    default y
+
+config MSH_CMD_HEXDUMP
+    bool "hexdump"
+    default y
+
+config MSH_CMD_MOUNT
+    bool "mount"
+    default y
+
+config MSH_CMD_UNMOUNT
+    bool "unmount"
+    default y
+
+config MSH_CMD_LSOF
+    bool "lsof"
+    depends on RT_USING_LWP
+
+config MSH_CMD_LIST_FD
+    bool "list_fd"
+
+config MSH_CMD_MKFS
+    bool "mkfs - format a filesystem"
+
+endif
+
+endmenu
+
+menu "Tasks and memory"
+
+config MSH_CMD_PS
+    bool "ps"
+    default y
+
+config MSH_CMD_LIST_THREAD
+    bool "list_thread"
+    default y
+
+config MSH_CMD_FREE
+    bool "free"
+    depends on RT_USING_HEAP
+    default y
+
+if RT_USING_MEMHEAP
+
+config MSH_CMD_LIST_HEAP
+    bool "list_heap"
+    default y
+
+config MSH_CMD_LIST_MEMHEAP
+    bool "list_memheap"
+
+endif
+
+config MSH_CMD_LIST_MEMPOOL
+    bool "list_mempool"
+    depends on RT_USING_MEMPOOL
+
+if RT_USING_LWP
+
+config MSH_CMD_LIST_PAGE
+    bool "list_page"
+    default y
+
+config MSH_CMD_LIST_PROCESS
+    bool "list_process"
+    default y
+
+config MSH_CMD_KILL
+    bool "kill"
+    default y
+
+config MSH_CMD_KILLALL
+    bool "killall"
+    default y
+
+config MSH_CMD_PIDOF
+    bool "pidof"
+    default y
+
+config MSH_CMD_LIST_CHANNEL
+    bool "list_channel"
+
+config MSH_CMD_LIST_SHM
+    bool "list_shm"
+    depends on RT_USING_USERSPACE
+
+config MSH_CMD_SYS_LOG
+    bool "sys_log"
+
+endif
+
+config MSH_CMD_CPU_BIND
+    bool "cpu_bind"
+    depends on RT_USING_LWP && RT_USING_SMP
+    default y
+
+if RT_USING_MODULE
+
+config MSH_CMD_LIST_MODULE
+    bool "list_module"
+    default y
+
+config MSH_CMD_LIST_SYMBOLS
+    bool "list_symbols"
+    default y
+
+endif
+
+endmenu
+
+menu "Kernel objects"
+
+config MSH_CMD_LIST_TIMER
+    bool "list_timer"
+
+config MSH_CMD_LIST_SEM
+    bool "list_sem"
+    depends on RT_USING_SEMAPHORE
+
+config MSH_CMD_LIST_MUTEX
+    bool "list_mutex"
+    depends on RT_USING_MUTEX
+
+config MSH_CMD_LIST_EVENT
+    bool "list_event"
+    depends on RT_USING_EVENT
+
+config MSH_CMD_LIST_MAILBOX
+    bool "list_mailbox"
+    depends on RT_USING_MAILBOX
+
+config MSH_CMD_LIST_MSGQUEUE
+    bool "list_msgqueue"
+    depends on RT_USING_MESSAGEQUEUE
+
+endmenu
+
+menu "Network"
+
+config MSH_CMD_IFCONFIG
+    bool "ifconfig"
+    depends on RT_USING_NETDEV
+    default y
+
+config MSH_CMD_PING
+    bool "ping"
+    depends on RT_USING_NETDEV || RT_LWIP_USING_PING || PKG_NETUTILS_PING
+    default y
+
+config MSH_CMD_DNS
+    bool "dns"
+    depends on RT_USING_NETDEV
+    default y
+
+config MSH_CMD_NETSTAT
+    bool "netstat"
+    depends on RT_USING_NETDEV
+    default y
+
+config MSH_CMD_WIFI
+    bool "wifi"
+    depends on RT_WLAN_MANAGE_ENABLE
+    default y
+
+config MSH_CMD_NAT
+    bool "nat"
+    depends on LWIP_USING_NAT
+
+config MSH_CMD_AT
+    bool "at"
+    depends on AT_USING_SERVER || AT_USING_CLIENT
+    default y
+
+endmenu
+
+menu "Hardware and drivers"
+
+config MSH_CMD_ADC
+    bool "adc"
+    depends on RT_USING_ADC
+
+if RT_USING_PWM
+
+config MSH_CMD_PWM_ENABLE
+    bool "pwm_enable"
+
+config MSH_CMD_PWM_DISABLE
+    bool "pwm_disable"
+
+config MSH_CMD_PWM_SET
+    bool "pwm_set"
+
+endif
+
+if RT_USING_SENSOR
+
+config MSH_CMD_SENSOR
+    bool "sensor"
+    default y
+
+config MSH_CMD_SENSOR_FIFO
+    bool "sensor_fifo"
+    default y
+
+config MSH_CMD_SENSOR_INT
+    bool "sensor_int"
+    default y
+
+config MSH_CMD_SENSOR_POLLING
+    bool "sensor_polling"
+    default y
+
+endif
+
+config MSH_CMD_DAC
+    bool "dac"
+    depends on RT_USING_DAC
+    default y
+
+config MSH_CMD_CANSTAT
+    bool "canstat"
+    depends on RT_USING_CAN
+    default y
+
+config MSH_CMD_ALARM_DUMP
+    bool "alarm_dump"
+    depends on RT_USING_ALARM
+    default y
+
+config MSH_CMD_SF
+    bool "sf"
+    depends on RT_USING_SFUD
+    default y
+
+config MSH_CMD_MTD_NAND
+    bool "mtd_nand"
+    depends on RT_USING_MTD_NAND && RT_MTD_NAND_DEBUG
+    default y
+
+endmenu
+
+menu "Power management"
+
+if RT_USING_PM
+
+config MSH_CMD_PM_DUMP
+    bool "pm_dump"
+
+config MSH_CMD_PM_REQUEST
+    bool "pm_request"
+
+config MSH_CMD_PM_RELEASE
+    bool "pm_release"
+
+config MSH_CMD_PM_RUN
+    bool "pm_run"
+
+endif
+
+endmenu
+
+menu "Developer tests and logging"
+
+config MSH_CMD_HELLO
+    bool "hello"
+
+config MSH_CMD_DBG
+    bool "dbg - debug a user process"
+    depends on RT_USING_LWP
+
+if RT_USING_UTEST
+
+config MSH_CMD_UTEST_LIST
+    bool "utest_list"
+    default y
+
+config MSH_CMD_UTEST_RUN
+    bool "utest_run"
+    default y
+
+endif
+
+if RT_USING_ULOG && ULOG_USING_FILTER
+
+config MSH_CMD_ULOG_TAG_LVL
+    bool "ulog_tag_lvl"
+    default y
+
+config MSH_CMD_ULOG_LVL
+    bool "ulog_lvl"
+    default y
+
+config MSH_CMD_ULOG_TAG
+    bool "ulog_tag"
+    default y
+
+config MSH_CMD_ULOG_KW
+    bool "ulog_kw"
+    default y
+
+config MSH_CMD_ULOG_FILTER
+    bool "ulog_filter"
+    default y
+
+endif
+
+if RT_USING_RT_LINK
+
+config MSH_CMD_RTLINK_STATUS
+    bool "rtlink_status"
+    default y
+
+config MSH_CMD_RT_LINK_DEINIT
+    bool "rt_link_deinit"
+    default y
+
+config MSH_CMD_RT_LINK_INIT
+    bool "rt_link_init"
+    default y
+
+endif
+
+if YMODEM_USING_FILE_TRANSFER
+
+config MSH_CMD_RY
+    bool "ry"
+    default y
+
+config MSH_CMD_SY
+    bool "sy"
+    default y
+
+endif
+
+if RT_USING_MEMTRACE
+
+config MSH_CMD_MEMTRACE
+    bool "memtrace"
+    default y
+
+config MSH_CMD_MEMCHECK
+    bool "memcheck"
+    default y
+
+endif
+
+endmenu
+
+endif # MSH_USING_BUILT_IN_COMMANDS
+
+# Internal build flags for sources shared by one or more commands.
+
+config RT_USING_SENSOR_CMD
+    def_bool MSH_CMD_SENSOR || MSH_CMD_SENSOR_FIFO || \
+             MSH_CMD_SENSOR_INT || MSH_CMD_SENSOR_POLLING
+
+config RT_WLAN_MSH_CMD_ENABLE
+    def_bool MSH_CMD_WIFI
+
+config AT_USING_CLI
+    def_bool MSH_CMD_AT
+
+config NETDEV_USING_IFCONFIG
+    def_bool MSH_CMD_IFCONFIG
+
+config NETDEV_USING_NETSTAT
+    def_bool MSH_CMD_NETSTAT
+
+config NETDEV_USING_PING
+    def_bool RT_USING_NETDEV && MSH_CMD_PING

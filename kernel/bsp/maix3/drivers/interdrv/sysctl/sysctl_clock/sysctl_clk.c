@@ -5912,6 +5912,7 @@ void sysctl_media_clk_set_leaf_en_multi(sysctl_media_clk_node_e leaf, bool enabl
 }
 
 
+#ifdef RT_USING_MSH
 static const char *const media_clk_names[SYSCTL_CLK_NODE_MAX] = {
     [SYSCTL_CLK_OSC24M] = "SYSCTL_CLK_OSC24M",
     [SYSCTL_CLK_ROOT_TIMERX_PULSE_IN] = "SYSCTL_CLK_ROOT_TIMERX_PULSE_IN",
@@ -6192,6 +6193,7 @@ static long k230_media_clk_dump(void)
     return 0;
 }
 MSH_CMD_EXPORT(k230_media_clk_dump, dump K230 media clock resource table);
+#endif /* RT_USING_MSH */
 
 static void sysctl_media_clk_locks_init(void)
 {

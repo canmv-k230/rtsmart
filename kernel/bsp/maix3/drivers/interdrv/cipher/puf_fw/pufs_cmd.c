@@ -16,7 +16,7 @@
 #include "pufs_hmac.h"
 #include "pufs_rt.h"
 
-#if defined(RT_USING_MSH) && defined(RT_PUFS_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 
 static void pufs_otp_dump_hex(pufs_otp_addr_t addr, const uint8_t *buf,
                               rt_size_t len)
@@ -538,7 +538,7 @@ MSH_CMD_EXPORT_ALIAS(do_pufs_otp, pufs_otp,
 
 #endif
 
-#if defined(RT_USING_MSH) && defined(RT_USING_PUFS_FILE_HASH)
+#ifdef RT_USING_MSH
 
 #define PUFS_FILE_HASH_CHUNK_SIZE 4096
 

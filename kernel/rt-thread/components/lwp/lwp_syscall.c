@@ -3099,6 +3099,7 @@ void sys_exit_critical(void)
 
 /* syscall: "sys_log" ret: "int" args: "const char*" "size" */
 static int __sys_log_enable = 0;
+#ifdef RT_USING_FINSH
 static int sys_log_enable(int argc, char** argv)
 {
     if (argc == 1)
@@ -3114,6 +3115,7 @@ static int sys_log_enable(int argc, char** argv)
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(sys_log_enable, sys_log, sys_log 1(enable)/0(disable));
+#endif
 
 int sys_log(const char* log, int size)
 {

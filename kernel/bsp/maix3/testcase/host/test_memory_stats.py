@@ -49,7 +49,9 @@ static unsigned int page_warnings;
 static const char *last_page_warning;
 #undef LOG_W
 #define LOG_W(fmt, ...) do { last_page_warning = (fmt); page_warnings++; } while (0)
+#define RT_USING_FINSH
 #include "page.c"
+#undef RT_USING_FINSH
 #undef LOG_W
 #include "heap.c"
 

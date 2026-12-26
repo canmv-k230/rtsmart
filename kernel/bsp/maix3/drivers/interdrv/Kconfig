@@ -27,31 +27,6 @@ menu "InterDriver"
                 select RT_USING_FPIOA
 
                 if RT_USING_PUFS
-                    config RT_USING_PUFS_FILE_HASH
-                        bool "Enable calculate file hash with pufs"
-                        default y
-                        depends on RT_USING_MSH
-                        help
-                            Enable the PUFS file-hash MSH commands for calculating a
-                            file digest with the PUFS hash engine.
-
-                            Command provided:
-                            - sha256 <path>
-                            - pufs_file_hash <path> [sha224|sha256|sha384|sha512|sha512_224|sha512_256|sm3]
-
-                    config RT_PUFS_ENABLE_BUILTIN_CMD
-                        bool "Enable pufs msh commands"
-                        default n
-                        depends on RT_USING_MSH
-                        help
-                            Enable built-in MSH commands for the PUFS driver.
-
-                            Commands provided:
-                            - pufs_otp read <addr> <len>
-                            - pufs_otp_sec query
-                            - pufs_otp_sec write <jtag|secure_boot|isp|all> [...]
-                            - pufs_otp_sec lock
-
                     config RT_PUFS_OTP_WRITE_ENABLE
                         bool "Enable OTP write and lock operations (DANGER: irreversible)"
                         default n
@@ -87,13 +62,6 @@ menu "InterDriver"
         bool "Enable FPIOA Driver"
         default y
 
-        if RT_USING_FPIOA
-            config RT_FPIOA_ENABLE_BUILTIN_CMD
-                bool "Enable fpioa test command"
-                depends on RT_USING_MSH
-                default n
-        endif
-
     config RT_USING_VG_LITE
         bool "Enable VG-Lite GPU driver"
         default y
@@ -112,24 +80,6 @@ menu "InterDriver"
         bool "Enable GPIO Driver"
         default n
         select RT_USING_FPIOA
-
-        if RT_USING_GPIO
-            config RT_GPIO_ENABLE_BUILTIN_CMD
-                bool "Enable gpio test command"
-                depends on RT_USING_MSH
-                default n
-                help
-                    Enable the built-in GPIO MSH test command.
-
-                    Commands provided:
-                    - gpio mode <pin> <mode>
-                    - gpio write <pin> <value>
-                    - gpio read <pin>
-                    - gpio pulse <pin> <high_ms> <low_ms> [count]
-                    - gpio irq <pin> <mode>
-                    - gpio irq_enable <pin>
-                    - gpio irq_disable <pin>
-        endif
 
     menuconfig RT_USING_HARDLOCK
         bool "Enable HardLock Driver"
@@ -180,14 +130,6 @@ menu "InterDriver"
         default n
 
         if RT_USING_I2C
-            config RT_I2C_ENABLE_BUILTIN_CMD
-                bool "Enable I2C diagnostic commands"
-                depends on RT_USING_MSH
-                select RT_USING_FPIOA
-                default n
-                help
-                    Enable the i2c_transfer and i2cdetect MSH commands.
-
             config RT_USING_SOFT_I2C
                 bool "Enable Soft I2C"
                 default n
@@ -288,27 +230,9 @@ menu "InterDriver"
         bool "Enable PDMA Driver"
         default n
 
-        if RT_USING_PDMA
-            config RT_PDMA_ENABLE_BUILTIN_TESTS
-                bool "Enable PDMA test commands"
-                depends on RT_USING_MSH
-                default n
-                help
-                    Enable the pdma_selftest and pdma_uart3_loopback MSH
-                    commands. These tests use UART2/UART3 and allocate PDMA
-                    channels while they run.
-        endif
-
     menuconfig RT_USING_PWM
         bool "Using PWM device drivers"
         default n
-
-        if RT_USING_PWM
-            config RT_PWM_ENABLE_BUILTIN_CMD
-                bool "Enable pwm test command"
-                depends on RT_USING_MSH
-                default n
-        endif
 
     menuconfig RT_USING_RTC_PMU
         bool "Using RTC/PMU device drivers"
@@ -543,14 +467,6 @@ menu "InterDriver"
                     Software watchdog applied to a complete SDIO CMD53 write
                     request, including I/O functions on SDIO combo cards. This
                     setting is independent of the controller instance.
-
-            config RT_SDIO_ENABLE_REPROBE_CMD
-                bool "Enable secondary-card reprobe command"
-                depends on RT_USING_MSH && MOUNT_SECOND_CARD
-                default n
-                help
-                    Enable the sdio_reprobe MSH command. The command removes,
-                    resets, reprobes, and remounts the secondary SD card.
         endif
 
     menuconfig RT_USING_SPI
@@ -579,15 +495,6 @@ menu "InterDriver"
             config RT_SPI2_RXSD
                 int "SPI2 ReadSample Delay"
                 default 0
-
-            config RT_SPI1_ENABLE_LOOPBACK_TEST
-                bool "Enable SPI1 loopback test command"
-                depends on RT_USING_SPI1 && RT_USING_MSH
-                default n
-                help
-                    Enable the spi1_loopback MSH command. The test temporarily
-                    reconfigures GPIO14-GPIO17 and requires GPIO16 and GPIO17
-                    to be connected.
         endif
 
 
@@ -595,24 +502,14 @@ menu "InterDriver"
         bool
         default y
         help
-            Enable the K230 PM resource-table layer and read-only msh dump
-            commands used to audit clocks, power domains, resets and device
-            bindings before runtime get/put migration.
+            Enable the K230 PM resource-table layer for clocks, power
+            domains, resets and device bindings.
 
         if K230_PM_RUNTIME
             config K230_PM_DEBUG
                 bool "Enable K230 PM debug traces"
                 default n
                 depends on RT_USING_MSH
-
-            config K230_PM_CMD
-                bool "Enable K230 PM msh commands"
-                default y
-                depends on RT_USING_MSH
-                help
-                    Build k230_pm command helpers such as k230_clk_dump,
-                    k230_pd_dump, k230_pm_dump, k230_pm_release_boot,
-                    k230_pm_dvfs_dump and k230_pm_selftest.
 
             config K230_PM_AGGRESSIVE_DEFAULT
                 bool "Release runtime-manageable boot pins late in boot"

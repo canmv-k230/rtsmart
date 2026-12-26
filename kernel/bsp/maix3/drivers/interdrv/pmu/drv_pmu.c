@@ -700,11 +700,13 @@ void rt_hw_board_shutdown(void)
 }
 #endif
 
+#ifdef RT_USING_MSH
 static void pmu_shutdown_cmd_entry(void)
 {
     pmu_do_shutdown("shell");
 }
 MSH_CMD_EXPORT_ALIAS(pmu_shutdown_cmd_entry, shutdown, shutdown machine);
+#endif
 
 int pmu_init(struct pmu_dev *pmu)
 {

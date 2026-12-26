@@ -1,8 +1,9 @@
 # VO debug command
 
-Enable `RT_USING_VO_DEBUG` under **Components Configuration → Enable VO debug
-shell command**. It defaults to `n` and requires MSH, POSIX file I/O and the MMU.
-The disabled build excludes the module and both shell command names.
+Enable `MSH_CMD_VO_DEBUG` under **K230 MSH commands > Media**.
+The alias `MSH_CMD_CANMV_VO_DEBUG` is selectable independently. Both default
+to `n` and require MSH, POSIX file I/O and the MMU. The linker discards the
+module when both are off.
 
 ```text
 vo_debug q

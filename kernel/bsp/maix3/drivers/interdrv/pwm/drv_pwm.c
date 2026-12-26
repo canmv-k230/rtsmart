@@ -89,20 +89,25 @@ typedef struct {
     volatile uint32_t pwm_chn_pulse[3]; /* 0x24-0x2C: Channel Pulse Width */
 } kd_pwm_t;
 
+#define PWM_INST_NUM        2
+#define PWM_CH_PER_INST     3
+_Static_assert(PWM_INST_NUM * PWM_CH_PER_INST == K_PWM_MAX_CHANNEL,
+               "K_PWM_MAX_CHANNEL must match PWM instance layout");
+
 /* PWM Instance Structure */
 struct pwm_inst {
     volatile kd_pwm_t* reg; /* PWM register base */
     uint32_t           period; /* Current period in clock cycles */
     uint32_t           scale; /* Current clock scale factor */
-    uint32_t           enable[3]; /* Channel enable status */
-    uint32_t           pulses[3]; /* Current pulse width in clock cycles */
+    uint32_t           enable[PWM_CH_PER_INST]; /* Channel enable status */
+    uint32_t           pulses[PWM_CH_PER_INST]; /* Current pulse width in clock cycles */
 };
 
 /* PWM Device Wrapper */
 struct pwm_inst_wrap {
     struct rt_device_pwm device; /* RT-Thread PWM device */
     void*                inst_type; /* Instance type identifier */
-    struct pwm_inst      pwm[2]; /* Two PWM instances (0 and 1) */
+    struct pwm_inst      pwm[PWM_INST_NUM]; /* Two PWM instances (0 and 1) */
 };
 
 static uint32_t _pwm_dev_inst_type;
@@ -114,8 +119,8 @@ static void kd_pwm_write_pulse(struct pwm_inst* inst, int channel,
                                uint32_t scale);
 
 /* PWM Channel Mapping */
-#define PWM_CHANNEL_TO_INST(ch)  ((ch) / 3) /* 0-2: instance 0, 3-5: instance 1 */
-#define PWM_CHANNEL_TO_SUBCH(ch) ((ch) % 3) /* Sub-channel within instance */
+#define PWM_CHANNEL_TO_INST(ch)  ((ch) / PWM_CH_PER_INST) /* 0-2: instance 0, 3-5: instance 1 */
+#define PWM_CHANNEL_TO_SUBCH(ch) ((ch) % PWM_CH_PER_INST) /* Sub-channel within instance */
 
 /**
  * @brief Start PWM output on specified channel
@@ -380,8 +385,8 @@ static rt_err_t kd_pwm_control(struct rt_device_pwm* device, int cmd, void* arg)
     }
 
     /* Validate channel number */
-    if (config.channel < 0 || config.channel > 5) {
-        LOG_E("Invalid channel %d", config.channel);
+    if (config.channel >= K_PWM_MAX_CHANNEL) {
+        LOG_E("Invalid channel %u", config.channel);
         return -RT_EINVAL;
     }
 
@@ -477,62 +482,57 @@ int rt_hw_pwm_init(void)
 }
 INIT_DEVICE_EXPORT(rt_hw_pwm_init);
 
-#if defined(RT_USING_MSH) && defined(RT_PWM_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 #include <finsh.h>
 #include <msh.h>
 
-static void do_pwm(int argc, char** argv)
+static int do_pwm(int argc, char** argv)
 {
-    if (argc < 3) {
-        rt_kprintf("Usage:\n  pwm enable <channel>\n  pwm disable <channel>\n"
-                   "  pwm set <channel> <period_ns> <pulse_ns>\n  pwm get <channel>\n"
-                   "Channels: 0-5\n");
-        return;
-    }
+    struct rt_pwm_configuration config = {0};
+    int cmd;
 
-    struct rt_pwm_configuration config  = { .channel = atoi(argv[2]) };
-    rt_device_t                 pwm_dev = rt_device_find("pwm");
+    if (argc < 3 || !msh_parse_u32(argv[2], &config.channel) ||
+        config.channel >= K_PWM_MAX_CHANNEL)
+        goto usage;
 
-    if (!pwm_dev) {
-        rt_kprintf("PWM device not found\n");
-        return;
-    }
-
-    const char* cmd = argv[1];
-    if (!rt_strcmp(cmd, "enable")) {
-        rt_kprintf(rt_device_control(pwm_dev, PWM_CMD_ENABLE, &config) == RT_EOK ? "Enabled PWM channel %d\n"
-                                                                                 : "Failed to enable channel %d\n",
-                   config.channel);
-    } else if (!rt_strcmp(cmd, "disable")) {
-        rt_kprintf(rt_device_control(pwm_dev, PWM_CMD_DISABLE, &config) == RT_EOK ? "Disabled PWM channel %d\n"
-                                                                                  : "Failed to disable channel %d\n",
-                   config.channel);
-    } else if (!rt_strcmp(cmd, "set") && argc == 5) {
-        config.period = atoi(argv[3]);
-        config.pulse  = atoi(argv[4]);
-        if (rt_device_control(pwm_dev, PWM_CMD_SET, &config) == RT_EOK) {
-            rt_kprintf("Set channel %d: period=%dns, pulse=%dns (%.1f%%)\n", config.channel, config.period, config.pulse,
-                       (float)config.pulse * 100 / config.period);
-        } else {
-            rt_kprintf("Failed to set PWM parameters\n");
-        }
-    } else if (!rt_strcmp(cmd, "get")) {
-        if (rt_device_control(pwm_dev, PWM_CMD_GET, &config) == RT_EOK) {
-            rt_kprintf("Channel %d: period=%dns, pulse=%dns (%.1f%%)\n", config.channel, config.period, config.pulse,
-                       (float)config.pulse * 100 / config.period);
-        } else {
-            rt_kprintf("Failed to get PWM parameters\n");
-        }
+    if (argc == 3 && !rt_strcmp(argv[1], "enable")) {
+        cmd = PWM_CMD_ENABLE;
+    } else if (argc == 3 && !rt_strcmp(argv[1], "disable")) {
+        cmd = PWM_CMD_DISABLE;
+    } else if (argc == 3 && !rt_strcmp(argv[1], "get")) {
+        cmd = PWM_CMD_GET;
+    } else if (argc == 5 && !rt_strcmp(argv[1], "set") &&
+               msh_parse_u32(argv[3], &config.period) && msh_parse_u32(argv[4], &config.pulse) &&
+               config.period && config.pulse <= config.period) {
+        cmd = PWM_CMD_SET;
     } else {
-        rt_kprintf("Invalid command\n");
+        goto usage;
     }
-}
 
-MSH_CMD_EXPORT_ALIAS(do_pwm, pwm,
-                     "PWM command:\n"
-                     "  enable <channel>\n"
-                     "  disable <channel>\n"
-                     "  set <channel> <period_ns> <pulse_ns>\n"
-                     "  get <channel>\n"
-                     "Channels: 0-5");
+    rt_device_t dev = rt_device_find("pwm");
+    if (dev != &pwm_inst_wrap.device.parent) {
+        rt_kprintf("PWM device not found\n");
+        return -RT_EIO;
+    }
+    rt_err_t result = rt_device_control(dev, cmd, &config);
+    if (result != RT_EOK) {
+        rt_kprintf("PWM %s failed: %ld\n", argv[1], (long)result);
+    } else if (cmd == PWM_CMD_GET || cmd == PWM_CMD_SET) {
+        unsigned long duty_tenths = config.period
+            ? (unsigned long)(((uint64_t)config.pulse * 1000ULL + config.period / 2) / config.period)
+            : 0UL;
+        rt_kprintf("Channel %u: period=%uns, pulse=%uns (%lu.%lu%%)\n", config.channel, config.period, config.pulse,
+                   duty_tenths / 10, duty_tenths % 10);
+    } else {
+        rt_kprintf("%s PWM channel %u\n", cmd == PWM_CMD_ENABLE ? "Enabled" : "Disabled", config.channel);
+    }
+    return result;
+
+usage:
+    rt_kprintf("Usage:\n  pwm enable <channel>\n  pwm disable <channel>\n"
+               "  pwm set <channel> <period_ns> <pulse_ns>\n  pwm get <channel>\n"
+               "Channels: 0-%u\n", K_PWM_MAX_CHANNEL - 1U);
+    return -RT_EINVAL;
+}
+MSH_CMD_EXPORT_ALIAS(do_pwm, pwm, enable/disable/set/get PWM channels);
 #endif

@@ -9114,7 +9114,7 @@ static void aic_log_station_rate(
           (unsigned int)response->rate_info);
 }
 
-#ifdef AIC8800_WIFI_DEBUG_STATS
+#if defined(AIC8800_WIFI_DEBUG_STATS) && defined(RT_USING_MSH)
 static void aic_stat_print_rate(rt_uint16_t rate_config)
 {
     rt_uint32_t format = (rate_config >> 11) & 0x07U;
@@ -9578,7 +9578,7 @@ static int aic8800_recover(int argc, char **argv)
 }
 MSH_CMD_EXPORT(aic8800_recover, restart AIC8800 USB radio or port for testing);
 #endif
-#endif /* AIC8800_WIFI_DEBUG_STATS */
+#endif /* AIC8800_WIFI_DEBUG_STATS && RT_USING_MSH */
 
 #ifdef AIC8800_WIFI_THERMAL_POLL
 /* The vendor USB driver's CONFIG_TEMP_CONTROL policy (rwnx_main.h):

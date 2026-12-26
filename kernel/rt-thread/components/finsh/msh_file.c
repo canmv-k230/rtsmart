@@ -392,22 +392,20 @@ int cmd_mkfs(int argc, char **argv)
     int result = 0;
     char *type = "elm"; /* use the default file system type as 'fatfs' */
 
-    if (argc == 2)
+    if (argc == 2 && argv[1][0] && argv[1][0] != '-')
     {
         result = dfs_mkfs(type, argv[1]);
     }
-    else if (argc == 4)
+    else if (argc == 4 && strcmp(argv[1], "-t") == 0 &&
+             argv[2][0] && argv[2][0] != '-' && argv[3][0] && argv[3][0] != '-')
     {
-        if (strcmp(argv[1], "-t") == 0)
-        {
-            type = argv[2];
-            result = dfs_mkfs(type, argv[3]);
-        }
+        type = argv[2];
+        result = dfs_mkfs(type, argv[3]);
     }
     else
     {
         rt_kprintf("Usage: mkfs [-t type] device\n");
-        return 0;
+        return -RT_EINVAL;
     }
 
     if (result != RT_EOK)
@@ -415,7 +413,7 @@ int cmd_mkfs(int argc, char **argv)
         rt_kprintf("mkfs failed, result=%d\n", result);
     }
 
-    return 0;
+    return result;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_mkfs, mkfs, format disk with file system);
 

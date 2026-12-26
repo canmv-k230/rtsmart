@@ -19,6 +19,7 @@
 
 #include "msh.h"
 #include "shell.h"
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef RT_USING_DFS
@@ -30,6 +31,21 @@
 #endif
 
 typedef int (*cmd_function_t)(int argc, char **argv);
+
+/* Decimal arguments only: a typo must not select channel or mode zero. */
+rt_bool_t msh_parse_u32(const char *arg, rt_uint32_t *value)
+{
+    char *end;
+    unsigned long long parsed;
+
+    if (*arg < '0' || *arg > '9')
+        return RT_FALSE;
+    parsed = strtoull(arg, &end, 10);
+    if (*end || parsed > RT_UINT32_MAX)
+        return RT_FALSE;
+    *value = (rt_uint32_t)parsed;
+    return RT_TRUE;
+}
 
 int msh_help(int argc, char **argv)
 {

@@ -352,6 +352,7 @@ void rt_page_get_stats(struct rt_memory_stats *stats)
     page_snapshot(stats, RT_NULL, RT_NULL);
 }
 
+#ifdef RT_USING_FINSH
 static int list_page(int argc, char **argv)
 {
     struct rt_memory_stats stats;
@@ -399,6 +400,7 @@ static int list_page(int argc, char **argv)
     return 0;
 }
 MSH_CMD_EXPORT(list_page, show buddy page usage and free blocks);
+#endif
 
 void rt_page_get_info(size_t *total_nr, size_t *free_nr)
 {

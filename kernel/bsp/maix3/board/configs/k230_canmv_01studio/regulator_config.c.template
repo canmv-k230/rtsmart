@@ -66,7 +66,7 @@
  *       CONFIG_RT_SDIO0_UHS=y
  *       CONFIG_RT_SDIO0_VQMMC="sd0_vqmmc"
  *       CONFIG_RT_SDIO0_VMMC="sd0_vmmc"   (or "" without a card power switch)
- *     and, for checking, CONFIG_RT_REGULATOR_ENABLE_BUILTIN_CMD=y.
+ *     and, for checking, CONFIG_MSH_CMD_REGULATOR=y.
  *  3. Boot log: "sd0: UHS-I SDR104 SDR50 DDR50" (the modes the controller
  *     reports), then with a UHS card "selected timing: UHS SDR104 ...".
  *     The regulator command shows sd0_vqmmc at 1800000 uV while the card runs.

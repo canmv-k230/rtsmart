@@ -23,6 +23,7 @@ void dbg_register(struct dbg_ops_t *dbg_ops)
 }
 RTM_EXPORT(dbg_register);
 
+#ifdef RT_USING_FINSH
 static int dbg(int argc, char **argv)
 {
     int ret = -1;
@@ -38,6 +39,7 @@ static int dbg(int argc, char **argv)
     return ret;
 }
 MSH_CMD_EXPORT(dbg, dbg);
+#endif
 
 uint32_t dbg_get_ins(void)
 {

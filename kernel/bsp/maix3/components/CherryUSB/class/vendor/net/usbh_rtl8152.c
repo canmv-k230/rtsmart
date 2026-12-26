@@ -3372,7 +3372,7 @@ err_t usbh_rtl8152_linkoutput(struct netif *netif, struct pbuf *p)
     return ERR_OK;
 }
 
-#ifdef CHERRY_USB_RTL8152_STATS
+#if defined(CHERRY_USB_RTL8152_STATS) && defined(RT_USING_MSH)
 /* Software counters only: the RX thread owns register IO after probe. */
 static int rtl8152_stats_cmd(int argc, char **argv)
 {

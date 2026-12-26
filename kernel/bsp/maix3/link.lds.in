@@ -54,7 +54,12 @@ SECTIONS
         /* section information for finsh shell */
         . = ALIGN(8);
         __fsymtab_start = .;
+#ifdef MSH_USING_BUILT_IN_COMMANDS
+        __fsymtab_unsplit_start = .;
         KEEP(*(FSymTab))
+        __fsymtab_unsplit_end = .;
+#endif
+        MSH_KEEP_COMMANDS
         __fsymtab_end = .;
         . = ALIGN(8);
         __vsymtab_start = .;

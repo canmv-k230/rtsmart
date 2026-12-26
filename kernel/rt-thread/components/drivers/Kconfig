@@ -351,12 +351,6 @@ config RT_USING_SENSOR
     select RT_USING_PIN
     default n
 
-if RT_USING_SENSOR
-    config RT_USING_SENSOR_CMD
-        bool "Using Sensor cmd"
-        default y
-endif
-
 config RT_USING_TOUCH
     bool "Using Touch device drivers"
     default n
@@ -671,10 +665,6 @@ menuconfig RT_USING_WIFI
 
             config RT_WLAN_SCAN_SORT
                 bool "Automatic sorting of scan results"
-                default y
-
-            config RT_WLAN_MSH_CMD_ENABLE
-                bool "MSH command Enable"
                 default y
 
             config RT_WLAN_AUTO_CONNECT_ENABLE

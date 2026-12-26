@@ -713,7 +713,9 @@ void rt_alarm_dump(void)
     rt_kprintf("+----------+---------------------+---------+---------+\n");
 }
 
+#ifdef RT_USING_FINSH
 FINSH_FUNCTION_EXPORT_ALIAS(rt_alarm_dump, __cmd_alarm_dump, dump alarm info);
+#endif
 
 /** \brief initialize alarm service system
  *

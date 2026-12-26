@@ -82,6 +82,7 @@ static void usage_unlock(rt_base_t level)
 #endif
 }
 
+#ifdef RT_USING_MSH
 static int thread_stats_copy(thread_usage_info* snapshot, rt_size_t capacity)
 {
     rt_base_t level;
@@ -103,6 +104,7 @@ static int thread_stats_copy(thread_usage_info* snapshot, rt_size_t capacity)
 
     return (int)count;
 }
+#endif
 
 static void thread_stats_print_snapshot(thread_usage_info* snapshot, int count)
 {
@@ -312,6 +314,7 @@ void thread_stats_scheduler_hook(struct rt_thread* from, struct rt_thread* to)
 #endif
 }
 
+#ifdef RT_USING_MSH
 static void thread_stats_print(void)
 {
     thread_usage_info* snapshot;
@@ -369,6 +372,7 @@ static rt_err_t usage_wait_full_snapshot(void)
 
     return RT_EOK;
 }
+#endif
 
 static void usage_thread_entry(void* parameter)
 {
@@ -472,6 +476,7 @@ rt_uint8_t sys_thread_usage(int tid)
     return INVALID_USAGE;
 }
 
+#ifdef RT_USING_MSH
 static rt_uint8_t sys_kernel_thread_usage_by_name(const char* thread_name)
 {
     thread_usage_info* p_info;
@@ -522,6 +527,7 @@ static rt_bool_t thread_usage_parse_tid(const char* arg, int* tid)
     *tid = value;
     return RT_TRUE;
 }
+#endif
 
 rt_err_t usage_set_period(int mill_sec)
 {
@@ -588,6 +594,7 @@ rt_int32_t cpu_usage_init(void)
 }
 INIT_COMPONENT_EXPORT(cpu_usage_init);
 
+#ifdef RT_USING_MSH
 int usage_show(int argc, char** argv)
 {
     (void)argc;
@@ -700,3 +707,4 @@ void set_usage_period(int argc, char** argv)
     usage_set_period(mill_sec);
 }
 MSH_CMD_EXPORT(set_usage_period, set the period of the system usage ms);
+#endif

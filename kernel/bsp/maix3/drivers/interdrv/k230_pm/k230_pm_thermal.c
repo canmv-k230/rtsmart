@@ -629,7 +629,7 @@ static void thermal_controller(void *arg)
     }
 }
 
-#if defined(RT_USING_MSH) && defined(K230_PM_CMD)
+#ifdef RT_USING_MSH
 bool k230_pm_thermal_get_status(struct k230_thermal_status *status)
 {
     rt_base_t level;
@@ -658,7 +658,7 @@ bool k230_pm_thermal_get_status(struct k230_thermal_status *status)
     status->sample_ticks = __atomic_load_n(&sample_ticks, __ATOMIC_ACQUIRE);
     return true;
 }
-#endif /* RT_USING_MSH && K230_PM_CMD */
+#endif /* RT_USING_MSH */
 
 int k230_pm_thermal_init(void)
 {

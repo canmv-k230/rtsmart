@@ -866,6 +866,7 @@ struct rt_dlmodule *dlmodule_find(const char *name)
 }
 RTM_EXPORT(dlmodule_find);
 
+#ifdef RT_USING_MSH
 int list_symbols(void)
 {
     extern int __rtmsymtab_start;
@@ -906,3 +907,4 @@ int list_module(void)
     return 0;
 }
 MSH_CMD_EXPORT(list_module, list modules in system);
+#endif

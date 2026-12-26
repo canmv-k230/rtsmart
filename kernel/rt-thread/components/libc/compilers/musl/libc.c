@@ -59,6 +59,7 @@ int *___errno_location(void)
 
 #endif
 
+#ifdef RT_USING_MSH
 int env_set(int argc, char** argv)
 {
     switch (argc)
@@ -100,3 +101,4 @@ int env_set(int argc, char** argv)
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(env_set, set, set or show environment variable);
+#endif

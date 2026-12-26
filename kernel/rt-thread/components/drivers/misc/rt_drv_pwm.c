@@ -183,83 +183,54 @@ FINSH_FUNCTION_EXPORT_ALIAS(rt_pwm_enable, pwm_enable, enable pwm by channel.);
 FINSH_FUNCTION_EXPORT_ALIAS(rt_pwm_set, pwm_set, set pwm.);
 
 #ifdef FINSH_USING_MSH
+#include <msh.h>
+
+static int pwm_command(int argc, char **argv, int cmd)
+{
+    struct rt_pwm_configuration config = {0};
+    rt_device_t dev;
+
+    if (argc != (cmd == PWM_CMD_SET ? 5 : 3) ||
+        !msh_parse_u32(argv[2], &config.channel) ||
+        (cmd == PWM_CMD_SET && (!msh_parse_u32(argv[3], &config.period) ||
+                                !msh_parse_u32(argv[4], &config.pulse) ||
+                                !config.period || config.pulse > config.period)))
+    {
+        rt_kprintf("Usage: %s <device> <channel>%s\n", argv[0],
+                   cmd == PWM_CMD_SET ? " <period_ns> <pulse_ns>" : "");
+        return -RT_EINVAL;
+    }
+
+    dev = rt_device_find(argv[1]);
+#ifdef RT_USING_DEVICE_OPS
+    if (!dev || dev->ops != &pwm_device_ops)
+#else
+    if (!dev || dev->control != _pwm_control)
+#endif
+    {
+        rt_kprintf("PWM device not found: %s\n", argv[1]);
+        return -RT_EIO;
+    }
+    return rt_device_control(dev, cmd, &config);
+}
+
 static int pwm_enable(int argc, char **argv)
 {
-    int result = 0;
-    struct rt_device_pwm *device = RT_NULL;
-
-    if (argc != 3)
-    {
-        rt_kprintf("Usage: pwm_enable pwm1 1\n");
-        result = -RT_ERROR;
-        goto _exit;
-    }
-
-    device = (struct rt_device_pwm *)rt_device_find(argv[1]);
-    if (!device)
-    {
-        result = -RT_EIO;
-        goto _exit;
-    }
-
-    result = rt_pwm_enable(device, atoi(argv[2]));
-
-_exit:
-    return result;
+    return pwm_command(argc, argv, PWM_CMD_ENABLE);
 }
-MSH_CMD_EXPORT(pwm_enable, pwm_enable pwm1 1);
+MSH_CMD_EXPORT(pwm_enable, pwm_enable pwm 1);
 
 static int pwm_disable(int argc, char **argv)
 {
-    int result = 0;
-    struct rt_device_pwm *device = RT_NULL;
-
-    if (argc != 3)
-    {
-        rt_kprintf("Usage: pwm_enable pwm1 1\n");
-        result = -RT_ERROR;
-        goto _exit;
-    }
-
-    device = (struct rt_device_pwm *)rt_device_find(argv[1]);
-    if (!device)
-    {
-        result = -RT_EIO;
-        goto _exit;
-    }
-
-    result = rt_pwm_disable(device, atoi(argv[2]));
-
-_exit:
-    return result;
+    return pwm_command(argc, argv, PWM_CMD_DISABLE);
 }
-MSH_CMD_EXPORT(pwm_disable, pwm_disable pwm1 1);
+MSH_CMD_EXPORT(pwm_disable, pwm_disable pwm 1);
 
 static int pwm_set(int argc, char **argv)
 {
-    int result = 0;
-    struct rt_device_pwm *device = RT_NULL;
-
-    if (argc != 5)
-    {
-        rt_kprintf("Usage: pwm_set pwm1 1 100 50\n");
-        result = -RT_ERROR;
-        goto _exit;
-    }
-
-    device = (struct rt_device_pwm *)rt_device_find(argv[1]);
-    if (!device)
-    {
-        result = -RT_EIO;
-        goto _exit;
-    }
-
-    result = rt_pwm_set(device, atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
-
-_exit:
-    return result;
+    return pwm_command(argc, argv, PWM_CMD_SET);
 }
-MSH_CMD_EXPORT(pwm_set, pwm_set pwm1 1 100 50);
+MSH_CMD_EXPORT(pwm_set, pwm_set pwm 1 100 50);
 
 #endif /* FINSH_USING_MSH */
 #endif /* RT_USING_FINSH */

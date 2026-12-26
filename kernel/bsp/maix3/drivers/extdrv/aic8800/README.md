@@ -553,7 +553,8 @@ worker is unavailable, restoration returns an error and releases its
 reservation.
 
 Enable `AIC8800_WIFI_DEBUG_STATS` to collect the optional USB, network, and
-receive-reorder diagnostics and export the read-only `aic8800_stat` command.
+receive-reorder diagnostics, and enable `MSH_CMD_AIC8800_STAT` (which selects
+`AIC8800_WIFI_DEBUG_STATS`) to export the read-only `aic8800_stat` command.
 The command reports common WLAN and firmware rate-control state followed by
 USB and SDIO transport counters when those transports are configured. The
 option also enables transmit ICMP checksum validation. It defaults off so

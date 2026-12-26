@@ -1,0 +1,420 @@
+menu "K230 MSH commands"
+    depends on MSH_USING_BUILT_IN_COMMANDS
+
+# The K230 linker maps MSH_CMD_FOO to the __cmd_foo record.
+
+menu "Board and console"
+
+config MSH_CMD_REBOOT
+    bool "reboot"
+    default y
+
+config MSH_CMD_REBOOT_TO_UPGRADE
+    bool "reboot_to_upgrade - enter firmware upgrade mode"
+    default y
+
+config MSH_CMD_EXIT
+    bool "exit - leave ADB shell"
+    depends on CHERRY_USB_DEVICE_FUNC_CDC_MTP_ADB || CHERRY_USB_DEVICE_FUNC_ADB || CHERRY_USB_DEVICE_FUNC_CDC_ADB
+    default y
+
+config MSH_CMD_CHIP_TEMP
+    bool "chip_temp"
+    depends on RT_USING_TS
+    default y
+
+endmenu
+
+menu "Files and storage"
+
+config MSH_CMD_SDIO_REPROBE
+    bool "sdio_reprobe"
+    depends on RT_USING_SDIO && MOUNT_SECOND_CARD
+    help
+        Enable the sdio_reprobe MSH command. The command removes,
+        resets, reprobes, and remounts the secondary SD card.
+
+if RT_USING_PUFS
+
+config MSH_CMD_SHA256
+    bool "sha256"
+    default y
+
+config MSH_CMD_PUFS_FILE_HASH
+    bool "pufs_file_hash"
+    help
+        Enable the pufs_file_hash MSH command for calculating a
+        file digest with the PUFS hash engine.
+
+        Command provided:
+        - pufs_file_hash <path> [sha224|sha256|sha384|sha512|sha512_224|sha512_256|sm3]
+
+endif
+
+endmenu
+
+menu "CPU usage"
+
+if RT_USING_USAGE
+
+config MSH_CMD_SYS_USAGE
+    bool "sys_usage"
+    default y
+
+config MSH_CMD_TOP
+    bool "top"
+    select MSH_CMD_TOP_EXIT
+
+config MSH_CMD_TOP_EXIT
+    bool "top_exit - stop periodic usage reports"
+
+config MSH_CMD_THREAD_USAGE
+    bool "thread_usage"
+
+config MSH_CMD_USAGE_SHOW
+    bool "usage_show"
+    default y
+
+config MSH_CMD_SET_USAGE_PERIOD
+    bool "set_usage_period"
+
+endif
+
+endmenu
+
+menu "Network"
+
+config MSH_CMD_NTP_SYNC
+    bool "ntp_sync"
+    depends on PKG_NETUTILS_NTP
+    default y
+
+config MSH_CMD_IPERF
+    bool "iperf"
+    depends on PKG_NETUTILS_IPERF
+    default y
+
+config MSH_CMD_NETIO
+    bool "netio"
+    depends on PKG_NETUTILS_NETIO
+    default y
+
+config MSH_CMD_TCPDUMP
+    bool "tcpdump"
+    depends on PKG_NETUTILS_TCPDUMP
+    default y
+
+config MSH_CMD_TFTP
+    bool "tftp"
+    depends on PKG_NETUTILS_TFTP
+    default y
+
+config MSH_CMD_TELNET_SERVER
+    bool "telnet_server"
+    depends on PKG_NETUTILS_TELNET
+    default y
+
+config MSH_CMD_RTL
+    bool "rtl"
+    depends on RT_USING_REALTEK
+    select REALTEK_ENABLE_DEBUG
+
+if RT_USING_AIC8800_WIFI
+
+config MSH_CMD_AIC8800_STAT
+    bool "aic8800_stat"
+    select AIC8800_WIFI_DEBUG_STATS
+
+config MSH_CMD_AIC8800_RECOVER
+    bool "aic8800_recover"
+    depends on AIC8800_WIFI_TRANSPORT_USB
+    select AIC8800_WIFI_DEBUG_STATS
+
+endif
+
+config MSH_CMD_RTL8152_STATS
+    bool "rtl8152_stats"
+    depends on CHERRY_USB_HOST_ENABLE_CLASS_NET_RTL8152
+    select CHERRY_USB_RTL8152_STATS
+
+config MSH_CMD_ESP_SPI_HD_STATS
+    bool "esp_spi_hd_stats"
+    depends on ESP_HOSTED_TRANSPORT_SPI_HD
+    select ESP_HOSTED_SPI_HD_STATS
+
+endmenu
+
+menu "USB"
+
+config MSH_CMD_LSUSB
+    bool "lsusb"
+    depends on ENABLE_CHERRY_USB_HOST
+    default y
+
+if CHERRY_USB_HOST_ENABLE_CLASS_SERIAL_EC200M
+
+config MSH_CMD_RD
+    bool "rd - monitor a USB serial port"
+
+config MSH_CMD_WR
+    bool "wr - write a USB serial port"
+
+endif
+
+if CHERRY_USB_HOST_ENABLE_CLASS_UVC
+
+config MSH_CMD_UVC_HOST_FORMATS
+    bool "uvc_host_formats"
+
+config MSH_CMD_UVC_HOST_PROFILE
+    bool "uvc_host_profile"
+
+config MSH_CMD_UVC_HOST_PROFILE_DUMP
+    bool "uvc_host_profile_dump"
+
+config MSH_CMD_UVC_HOST_PROFILE_RESET
+    bool "uvc_host_profile_reset"
+
+endif
+
+if CHERRY_USB_DEVICE_FUNC_HID || CHERRY_USB_DEVICE_FUNC_HID_CDC_MTP
+
+config MSH_CMD_HID_RD
+    bool "hid_rd"
+
+config MSH_CMD_HID_WR
+    bool "hid_wr"
+
+endif
+
+endmenu
+
+menu "Hardware and drivers"
+
+if RT_USING_PWM
+
+config MSH_CMD_PWM
+    bool "pwm"
+
+endif
+
+if RT_USING_I2C
+
+config MSH_CMD_I2C_TRANSFER
+    bool "i2c_transfer"
+    select RT_USING_FPIOA
+
+config MSH_CMD_I2CDETECT
+    bool "i2cdetect"
+    select RT_USING_FPIOA
+
+endif
+
+config MSH_CMD_DEVMEM2
+    bool "devmem2 - read or write physical memory"
+    default y
+
+config MSH_CMD_GPIO
+    bool "gpio"
+    depends on RT_USING_GPIO
+    help
+        Enable the built-in GPIO MSH test command.
+
+        Commands provided:
+        - gpio mode <pin> <mode>
+        - gpio write <pin> <value>
+        - gpio read <pin>
+        - gpio pulse <pin> <high_ms> <low_ms> [count]
+        - gpio irq <pin> <mode>
+        - gpio irq_enable <pin>
+        - gpio irq_disable <pin>
+
+config MSH_CMD_FPIOA
+    bool "fpioa"
+    depends on RT_USING_FPIOA
+
+if RT_USING_PDMA
+
+config MSH_CMD_PDMA_SELFTEST
+    bool "pdma_selftest"
+
+config MSH_CMD_PDMA_UART3_LOOPBACK
+    bool "pdma_uart3_loopback"
+    help
+        Use UART2/UART3 and allocate PDMA channels during the test.
+
+endif
+
+config MSH_CMD_SPI1_LOOPBACK
+    bool "spi1_loopback"
+    depends on RT_USING_SPI1
+    help
+        Enable the spi1_loopback MSH command. The test temporarily
+        reconfigures GPIO14-GPIO17 and requires GPIO16 and GPIO17
+        to be connected.
+
+config MSH_CMD_REGULATOR
+    bool "regulator"
+    depends on RT_USING_REGULATOR
+    help
+        Enable the regulator MSH command. It lists the board
+        rails and can enable them and set or sweep their voltage
+        within the rail limits.
+
+if RT_USING_PUFS
+
+config MSH_CMD_PUFS_OTP
+    bool "pufs_otp - OTP access"
+    help
+        Read OTP data: pufs_otp read <addr> <len>.
+
+config MSH_CMD_PUFS_OTP_SEC
+    bool "pufs_otp_sec"
+    help
+        Query, write or lock the OTP security configuration. Actual writes
+        and locks require RT_PUFS_OTP_WRITE_ENABLE and are irreversible.
+
+endif
+
+endmenu
+
+menu "Media"
+
+# Source-built MPP modules (connector, sensor, and private dev MPP builds) emit
+# per-command FSymTab.__cmd_* sections selected below. Prebuilt public MPP
+# archives compiled before per-command sections use unsplit FSymTab and remain
+# linked while MSH_USING_BUILT_IN_COMMANDS is enabled.
+
+if RT_USING_MPP
+
+config MSH_CMD_LIST_CONNECTOR
+    bool "list_connector"
+    default y
+
+config MSH_CMD_LIST_SENSOR
+    bool "list_sensor"
+    help
+        List detected camera sensor drivers (requires non-CanMV SDK config,
+        i.e. CONFIG_SDK_ENABLE_CANMV unset).
+
+config MSH_CMD_GMSL2_STATUS
+    bool "gmsl2_status"
+    help
+        Show GMSL2 sensor bridge link status (requires SDK-level
+        CONFIG_MPP_SENSOR_BRIDGE_GMSL2).
+
+config MSH_CMD_ISP_READ
+    bool "isp_read"
+
+config MSH_CMD_ISP_REG_DUMP
+    bool "isp_reg_dump"
+
+config MSH_CMD_ISP_WRITE
+    bool "isp_write - write ISP registers"
+
+config MSH_CMD_MPP_GET_LOG_LEVEL
+    bool "mpp_get_log_level"
+    default y
+
+config MSH_CMD_MPP_SET_LOG_LEVEL
+    bool "mpp_set_log_level"
+
+config MSH_CMD_VENC_ENABLE_DROP
+    bool "venc_enable_drop"
+
+config MSH_CMD_VENC_FLUSH_OUTPUT
+    bool "venc_flush_output"
+
+endif
+
+if RT_USING_POSIX && ARCH_MM_MMU
+
+config MSH_CMD_VO_DEBUG
+    bool "vo_debug"
+    help
+        Export vo_debug to inspect VO registers, toggle layer mixer
+        enable bits, and dump physical frame buffers to files. Supports
+        hardware video layers 1 through 3 and OSD layers 0 through 7.
+        Register changes bypass MPP state and may be overwritten by it.
+
+config MSH_CMD_CANMV_VO_DEBUG
+    bool "canmv_vo_debug"
+
+endif
+
+endmenu
+
+menu "Power and clocks"
+
+if K230_PM_RUNTIME
+
+config MSH_CMD_K230_CLK_DUMP
+    bool "k230_clk_dump"
+
+config MSH_CMD_K230_MEDIA_CLK_DUMP
+    bool "k230_media_clk_dump"
+
+config MSH_CMD_K230_PD_DUMP
+    bool "k230_pd_dump"
+
+config MSH_CMD_K230_PM_DUMP
+    bool "k230_pm_dump"
+
+config MSH_CMD_K230_PM_SELFTEST
+    bool "k230_pm_selftest"
+
+config MSH_CMD_K230_PM_RELEASE_BOOT
+    bool "k230_pm_release_boot - release boot clocks and power pins"
+
+endif
+
+config MSH_CMD_K230_PM_DVFS_DUMP
+    bool "k230_pm_dvfs_dump"
+    depends on K230_PM_DVFS
+
+config MSH_CMD_K230_PM_THERMAL_DUMP
+    bool "k230_pm_thermal_dump"
+    depends on K230_PM_THERMAL_PROTECT
+
+config MSH_CMD_SHUTDOWN
+    bool "shutdown"
+    depends on RT_USING_RTC_PMU
+    default y
+
+endmenu
+
+menu "OTA and developer tests"
+
+# OTA commands require SDK-level CONFIG_ENABLE_OTA (defined outside kernel Kconfig).
+config MSH_CMD_OTA_INFO
+    bool "ota_info"
+    default y
+
+config MSH_CMD_OTA_CONFIRM
+    bool "ota_confirm - confirm the current trial boot"
+
+config MSH_CMD_OTA_ROLLBACK
+    bool "ota_rollback - mark the current slot bad"
+
+config MSH_CMD_BACKTRACE_TEST
+    bool "backtrace_test - trigger deliberate kernel faults"
+
+if UTEST_RTC_TC
+
+config MSH_CMD_RTC_SAMPLE
+    bool "rtc_sample"
+    default y
+
+config MSH_CMD_ALARM_SAMPLE
+    bool "alarm_sample"
+    default y
+
+config MSH_CMD_RTC_INTERFACE_SAMPLE
+    bool "rtc_interface_sample"
+    default y
+
+endif
+
+endmenu
+
+endmenu # K230 MSH commands

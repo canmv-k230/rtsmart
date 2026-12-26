@@ -16,7 +16,9 @@
 #include <rthw.h>
 #include <rtthread.h>
 
+#ifdef RT_USING_MSH
 #include <msh.h>
+#endif
 
 #include <dfs_fs.h>
 #include <dfs_posix.h>
@@ -303,11 +305,17 @@ static rt_bool_t auto_exec_cmd_is_trusted_preload(const char *cmd)
       && rt_strncmp(cmd, K230_TRUSTED_PRELOAD_CMD, cmd0_size) == 0;
 }
 
+#ifdef FINSH_ARG_MAX
+#define AUTO_EXEC_ARG_MAX FINSH_ARG_MAX
+#else
+#define AUTO_EXEC_ARG_MAX 10
+#endif
+
 static void auto_exec_trusted_preload(const char *cmd_line)
 {
   char *cmd_copy;
   char *cursor;
-  char *argv[FINSH_ARG_MAX];
+  char *argv[AUTO_EXEC_ARG_MAX];
   int argc = 0;
 
   cmd_copy = rt_strdup(cmd_line);
@@ -376,7 +384,7 @@ static void ota_run_fs_recover_hook(void)
 {
   char *cmd_copy;
   char *cursor;
-  char *argv[FINSH_ARG_MAX];
+  char *argv[AUTO_EXEC_ARG_MAX];
   int argc = 0;
   int pid;
   rt_tick_t start;
@@ -557,9 +565,13 @@ int main(void) {
       else {
         rt_kprintf("secure boot requires CONFIG_RTT_AUTO_EXEC_CMD to start with @preload; skip auto exec\n");
       }
-#else
+#elif defined(RT_USING_MSH)
       else {
         msh_exec(CONFIG_RTT_AUTO_EXEC_CMD, cmd_length);
+      }
+#else
+      else {
+        rt_kprintf("msh disabled; skip auto exec\n");
       }
 #endif
     }

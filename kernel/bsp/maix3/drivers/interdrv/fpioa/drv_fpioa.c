@@ -754,8 +754,9 @@ int drv_fpioa_is_func_supported_by_pin(int pin, fpioa_func_t func)
     return 0;
 }
 
-#if defined(RT_USING_MSH) && defined(RT_FPIOA_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 #include <msh.h>
+#include <stdlib.h>
 
 static void fpioa_show_pin_info(int pin)
 {

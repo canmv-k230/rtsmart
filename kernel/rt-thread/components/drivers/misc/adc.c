@@ -13,7 +13,6 @@
 #include <rtdevice.h>
 
 #include <string.h>
-#include <stdlib.h>
 
 #define DBG_TAG "adc"
 #define DBG_LVL DBG_INFO
@@ -145,91 +144,76 @@ rt_err_t rt_adc_disable(rt_adc_device_t dev, rt_uint32_t channel)
 }
 
 #ifdef FINSH_USING_MSH
+#include <msh.h>
+
+static rt_adc_device_t adc_find(const char *name)
+{
+    rt_device_t dev = rt_device_find(name);
+
+    /* Multiple unrelated device classes register as Miscellaneous. */
+#ifdef RT_USING_DEVICE_OPS
+    if (!dev || dev->ops != &adc_ops)
+#else
+    if (!dev || dev->read != _adc_read)
+#endif
+        return RT_NULL;
+    return (rt_adc_device_t)dev;
+}
 
 static int adc(int argc, char **argv)
 {
-    int value = 0;
-    int result = RT_EOK;
-    static rt_adc_device_t adc_device = RT_NULL;
-    char *result_str;
+    static char selected[RT_NAME_MAX + 1];
+    rt_adc_device_t dev;
+    rt_uint32_t channel;
+    rt_err_t result;
 
-    if (argc > 1)
+    if (argc != 3)
+        goto usage;
+
+    if (!strcmp(argv[1], "probe"))
     {
-        if (!strcmp(argv[1], "probe"))
+        selected[0] = '\0';
+        if (strlen(argv[2]) > RT_NAME_MAX || !adc_find(argv[2]))
         {
-            if (argc == 3)
-            {
-                adc_device = (rt_adc_device_t)rt_device_find(argv[2]);
-                result_str = (adc_device == RT_NULL) ? "failure" : "success";
-                rt_kprintf("probe %s %s \n", argv[2], result_str);
-            }
-            else
-            {
-                rt_kprintf("adc probe <adc_name>   - probe adc by name\n");
-            }
+            rt_kprintf("ADC device not found: %s\n", argv[2]);
+            return -RT_ERROR;
         }
-        else
-        {
-            if (adc_device == RT_NULL)
-            {
-                rt_kprintf("Please using 'adc probe <adc_name>' first\n");
-                return -RT_ERROR;
-            }
-            if (!strcmp(argv[1], "enable"))
-            {
-                if (argc == 3)
-                {
-                    result = rt_adc_enable(adc_device, atoi(argv[2]));
-                    result_str = (result == RT_EOK) ? "success" : "failure";
-                    rt_kprintf("%s channel %d enables %s \n", adc_device->parent.parent.name, atoi(argv[2]), result_str);
-                }
-                else
-                {
-                    rt_kprintf("adc enable <channel>   - enable adc channel\n");
-                }
-            }
-            else if (!strcmp(argv[1], "read"))
-            {
-                if (argc == 3)
-                {
-                    value = rt_adc_read(adc_device, atoi(argv[2]));
-                    rt_kprintf("%s channel %d  read value is 0x%08X \n", adc_device->parent.parent.name, atoi(argv[2]), value);
-                }
-                else
-                {
-                    rt_kprintf("adc read <channel>     - read adc value on the channel\n");
-                }
-            }
-            else if (!strcmp(argv[1], "disable"))
-            {
-                if (argc == 3)
-                {
-                    result = rt_adc_disable(adc_device, atoi(argv[2]));
-                    result_str = (result == RT_EOK) ? "success" : "failure";
-                    rt_kprintf("%s channel %d disable %s \n", adc_device->parent.parent.name, atoi(argv[2]), result_str);
-                }
-                else
-                {
-                    rt_kprintf("adc disable <channel>  - disable adc channel\n");
-                }
-            }
-            else
-            {
-                rt_kprintf("Unknown command. Please enter 'adc' for help\n");
-            }
-        }
+        rt_strncpy(selected, argv[2], RT_NAME_MAX);
+        rt_kprintf("Selected ADC: %s\n", selected);
+        return RT_EOK;
     }
+
+    if (!msh_parse_u32(argv[2], &channel))
+        goto usage;
+    dev = selected[0] ? adc_find(selected) : RT_NULL;
+    if (!dev)
+    {
+        rt_kprintf("Select an ADC with 'adc probe <name>' first\n");
+        return -RT_ERROR;
+    }
+    if (!strcmp(argv[1], "read"))
+    {
+        rt_uint32_t value;
+        /* Call ops->convert directly: rt_adc_read() discards the error status. */
+        result = dev->ops->convert(dev, channel, &value);
+        if (result == RT_EOK)
+            rt_kprintf("%s channel %u: 0x%08x\n", selected, channel, value);
+    }
+    else if (!strcmp(argv[1], "enable"))
+        result = rt_adc_enable(dev, channel);
+    else if (!strcmp(argv[1], "disable"))
+        result = rt_adc_disable(dev, channel);
     else
-    {
-        rt_kprintf("Usage: \n");
-        rt_kprintf("adc probe <adc_name>   - probe adc by name\n");
-        rt_kprintf("adc read <channel>     - read adc value on the channel\n");
-        rt_kprintf("adc disable <channel>  - disable adc channel\n");
-        rt_kprintf("adc enable <channel>   - enable adc channel\n");
-        result = -RT_ERROR;
-    }
-    return RT_EOK;
+        goto usage;
+
+    if (result != RT_EOK)
+        rt_kprintf("ADC %s failed: %ld\n", argv[1], (long)result);
+    return result;
+
+usage:
+    rt_kprintf("Usage: adc probe <name> | adc read|enable|disable <channel>\n");
+    return -RT_EINVAL;
 }
-MSH_CMD_EXPORT(adc, adc function);
+MSH_CMD_EXPORT(adc, probe or control an ADC channel);
 
 #endif /* FINSH_USING_MSH */

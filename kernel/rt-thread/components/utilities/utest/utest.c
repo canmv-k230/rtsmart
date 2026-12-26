@@ -45,7 +45,9 @@
 static rt_uint8_t utest_log_lv = UTEST_LOG_ALL;
 static utest_tc_export_t tc_table = RT_NULL;
 static rt_size_t tc_num;
+#ifdef RT_USING_FINSH
 static rt_uint32_t tc_loop;
+#endif
 static struct utest local_utest = {UTEST_PASSED, 0, 0};
 
 #if defined(__ICCARM__) || defined(__ICCRX__)         /* for IAR compiler */
@@ -84,6 +86,7 @@ int utest_init(void)
 }
 INIT_COMPONENT_EXPORT(utest_init);
 
+#ifdef RT_USING_FINSH
 static void utest_tc_list(void)
 {
     rt_size_t i = 0;
@@ -96,6 +99,7 @@ static void utest_tc_list(void)
     }
 }
 MSH_CMD_EXPORT_ALIAS(utest_tc_list, utest_list, output all utest testcase);
+#endif
 
 static const char *file_basename(const char *file)
 {
@@ -115,6 +119,7 @@ static const char *file_basename(const char *file)
     return (const char *)rst;
 }
 
+#ifdef RT_USING_FINSH
 static int utest_help(void)
 {
     rt_kprintf("\n");
@@ -278,6 +283,7 @@ static void utest_testcase_run(int argc, char** argv)
     }
 }
 MSH_CMD_EXPORT_ALIAS(utest_testcase_run, utest_run, utest_run [-thread or -help] [testcase name] [loop num]);
+#endif
 
 utest_t utest_handle_get(void)
 {

@@ -687,13 +687,12 @@ if RT_USING_AIC8800_WIFI
     menu "Debugging"
 
         config AIC8800_WIFI_DEBUG_STATS
-            bool "Enable debug statistics and aic8800_stat"
+            bool "Enable debug statistics"
             depends on RT_USING_MSH
             default n
             help
                 Collect common WLAN, USB, SDIO, receive-reorder, and firmware
-                rate-control statistics and export the read-only aic8800_stat
-                shell command. This also enables transmit ICMP checksum
+                rate-control statistics. This also enables transmit ICMP checksum
                 validation and USB TX completion-latency counters. With this
                 option disabled, stat-only fields and
                 per-frame accounting are not compiled.

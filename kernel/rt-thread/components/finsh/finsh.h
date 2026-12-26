@@ -20,6 +20,15 @@ typedef long (*syscall_func)(void);
 
 #ifdef FINSH_USING_SYMTAB
 
+/* K230's linker keeps the selected commands by exported name, including aliases. */
+#ifdef CHIP_K230
+#define FINSH_ENTRY_SECTION(cmd) SECTION("FSymTab." #cmd)
+#define FINSH_STRING_SECTION(cmd) SECTION(".rodata.name." #cmd)
+#else
+#define FINSH_ENTRY_SECTION(cmd) SECTION("FSymTab")
+#define FINSH_STRING_SECTION(cmd) SECTION(".rodata.name")
+#endif
+
 #ifdef __TI_COMPILER_VERSION__
 #define __TI_FINSH_EXPORT_FUNCTION(f)  PRAGMA(DATA_SECTION(f,"FSymTab"))
 #endif
@@ -52,9 +61,9 @@ typedef long (*syscall_func)(void);
 
         #else
             #define FINSH_FUNCTION_EXPORT_CMD(name, cmd, desc)                      \
-                const char __fsym_##cmd##_name[] SECTION(".rodata.name") = #cmd;    \
-                const char __fsym_##cmd##_desc[] SECTION(".rodata.name") = #desc;   \
-                RT_USED const struct finsh_syscall __fsym_##cmd SECTION("FSymTab")= \
+                const char __fsym_##cmd##_name[] FINSH_STRING_SECTION(cmd) = #cmd;  \
+                const char __fsym_##cmd##_desc[] FINSH_STRING_SECTION(cmd) = #desc; \
+                RT_USED const struct finsh_syscall __fsym_##cmd FINSH_ENTRY_SECTION(cmd) = \
                 {                           \
                     __fsym_##cmd##_name,    \
                     __fsym_##cmd##_desc,    \
@@ -87,7 +96,7 @@ typedef long (*syscall_func)(void);
         #else
             #define FINSH_FUNCTION_EXPORT_CMD(name, cmd, desc)                      \
                 const char __fsym_##cmd##_name[] = #cmd;                            \
-                RT_USED const struct finsh_syscall __fsym_##cmd SECTION("FSymTab")= \
+                RT_USED const struct finsh_syscall __fsym_##cmd FINSH_ENTRY_SECTION(cmd) = \
                 {                                                                   \
                     __fsym_##cmd##_name,                                            \
                     (syscall_func)&name                                             \

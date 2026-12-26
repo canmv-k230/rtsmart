@@ -376,7 +376,7 @@ def main():
         cc = [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
               "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-unused-variable",
               "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-I", str(build)]
-        enabled = ["-DRT_USING_REGULATOR", "-DRT_USING_MSH", "-DRT_REGULATOR_ENABLE_BUILTIN_CMD",
+        enabled = ["-DRT_USING_REGULATOR", "-DRT_USING_MSH",
                    "-DMSH_CMD_EXPORT_ALIAS(...)="]
         for name, flags, extra in (("test", enabled, [str(build / "board.c")]),
                                    ("disabled", [], [])):

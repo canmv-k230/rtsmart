@@ -727,7 +727,6 @@ pid_t waitpid(pid_t pid, int *status, int options)
     return ret;
 }
 
-#ifdef RT_USING_FINSH
 /* copy from components/finsh/cmd.c */
 static void object_split(int len)
 {
@@ -859,6 +858,7 @@ long list_process(void)
     }
     return 0;
 }
+#ifdef RT_USING_FINSH
 MSH_CMD_EXPORT(list_process, list process);
 
 static int cmd_kill(int argc, char** argv)
@@ -1212,7 +1212,7 @@ int lwp_setaffinity(pid_t pid, int cpu)
     return ret;
 }
 
-#ifdef RT_USING_SMP
+#if defined(RT_USING_SMP) && defined(RT_USING_FINSH)
 static void cmd_cpu_bind(int argc, char** argv)
 {
     int pid;

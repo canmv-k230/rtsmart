@@ -29,6 +29,8 @@
 
 #define NSEC_PER_SEC 1000000000L
 
+#define K_PWM_MAX_CHANNEL   6
+
 #define KD_PWM_CMD_ENABLE   _IOW('P', 0, int)
 #define KD_PWM_CMD_DISABLE  _IOW('P', 1, int)
 #define KD_PWM_CMD_SET_CFG  _IOW('P', 2, int)

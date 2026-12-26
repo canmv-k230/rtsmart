@@ -1679,7 +1679,7 @@ void start_interactive_mode(void)
 #endif
 }
 
-#if defined (REALTEK_INTERACTIVE_CMD) && defined(RT_USING_MSH)
+#ifdef RT_USING_MSH
 #include <finsh.h> // For MSH_CMD_EXPORT
 
 static void rtl_wrap(int argc, char **argv)

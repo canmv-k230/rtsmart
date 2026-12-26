@@ -1309,7 +1309,7 @@ _error1:
 }
 INIT_DEVICE_EXPORT_SEQ(kd_pin_init, 010);
 
-#if defined(RT_USING_MSH) && defined(RT_GPIO_ENABLE_BUILTIN_CMD) // Enable GPIO command in MSH
+#ifdef RT_USING_MSH // Enable GPIO command in MSH
 #include <msh.h>
 
 #include <finsh.h> // For MSH_CMD_EXPORT

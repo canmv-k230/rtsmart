@@ -9,7 +9,7 @@ src = [
 ]
 CPPPATH = [cwd]
 
-if GetDepend('K230_PM_CMD'):
+if GetDepend('RT_USING_MSH'):
     src += ['k230_pm_cmd.c']
 
 if GetDepend('K230_PM_DVFS'):

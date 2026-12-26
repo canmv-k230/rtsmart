@@ -3112,8 +3112,10 @@ static int cmd_ota_confirm(int argc, char **argv)
 {
     int ret;
 
-    (void)argc;
-    (void)argv;
+    if (argc != 1) {
+        rt_kprintf("Usage: %s\n", argv[0]);
+        return -RT_EINVAL;
+    }
     rt_mutex_take(&g_ota_lock, RT_WAITING_FOREVER);
     ret = ota_ioc_confirm_boot_locked();
     rt_mutex_release(&g_ota_lock);
@@ -3126,8 +3128,10 @@ static int cmd_ota_rollback(int argc, char **argv)
 {
     int ret;
 
-    (void)argc;
-    (void)argv;
+    if (argc != 1) {
+        rt_kprintf("Usage: %s\n", argv[0]);
+        return -RT_EINVAL;
+    }
     rt_mutex_take(&g_ota_lock, RT_WAITING_FOREVER);
     ret = ota_ioc_rollback_locked();
     rt_mutex_release(&g_ota_lock);

@@ -11,8 +11,10 @@
 #include <rtdevice.h>
 
 #include "usbd_adb.h"
+#ifdef RT_USING_MSH
 #include <finsh.h>
 #include <shell.h>
+#endif
 #include <dirent.h>
 #include <unistd.h>
 
@@ -117,6 +119,7 @@ struct usb_msosv1_descriptor msosv1_desc = {
  */
 static struct usbd_interface intf0;
 
+#ifdef RT_USING_MSH
 struct usbd_adb_shell {
     struct rt_device parent;
     struct rt_ringbuffer rx_rb;
@@ -127,6 +130,7 @@ struct usbd_adb_shell {
     rt_thread_t adb_rx_thread;
     rt_bool_t use_adb_console;
 } g_usbd_adb_shell;
+#endif
 
 /* Debug switch: set to 1 to enable debug output, 0 to disable */
 #define ADB_SYNC_DEBUG 0
@@ -329,6 +333,7 @@ static bool process_next_header(const uint8_t *remaining_data, uint32_t remainin
     return false;
 }
 
+#ifdef RT_USING_MSH
 /*
  * Thread entry: process console RX notifications in thread context
  * Uses counting semaphore - processes ALL notifications, never drops
@@ -608,13 +613,16 @@ rt_bool_t is_use_adb_console()
 {
     return g_usbd_adb_shell.use_adb_console;
 }
+#endif
 
 void canmv_usb_device_adb_init(void)
 {
     uint8_t busid = USB_DEVICE_BUS_ID;
     rt_err_t result;
 
+#ifdef RT_USING_MSH
     usbd_adb_shell_init(ADB_IN_EP, ADB_OUT_EP);
+#endif
 
     result = usbd_adb_sync_init();
     if (result != RT_EOK) {

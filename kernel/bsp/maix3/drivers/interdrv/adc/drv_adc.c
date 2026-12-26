@@ -223,12 +223,10 @@ static rt_err_t k230_adc_read(rt_uint32_t channel, rt_uint32_t* value)
 static rt_err_t k230_adc_enabled(struct rt_adc_device* device, rt_uint32_t channel, rt_bool_t enabled)
 {
     (void)device;
-    (void)channel;
     (void)enabled;
 
     // we use oneshot mode to read adc, so no need to enable or disable.
-
-    return RT_EOK;
+    return channel < K_ADC_MAX_CHANNEL ? RT_EOK : -RT_EINVAL;
 }
 
 static rt_err_t k230_adc_convert(struct rt_adc_device* device, rt_uint32_t channel, rt_uint32_t* value)

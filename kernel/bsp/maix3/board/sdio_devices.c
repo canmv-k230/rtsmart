@@ -171,7 +171,7 @@ static int board_sdio_reprobe(int host)
     return board_sdio_cd_mount(host);
 }
 
-#if defined(RT_USING_MSH) && defined(RT_SDIO_ENABLE_REPROBE_CMD)
+#ifdef RT_USING_MSH
 static int sdio_reprobe(int argc, char **argv)
 {
     int host;

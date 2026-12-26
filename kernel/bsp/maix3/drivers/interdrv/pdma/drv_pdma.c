@@ -700,7 +700,7 @@ static void pdma_irq(int irq, void* param)
     }
 }
 
-#if defined(RT_USING_MSH) && defined(RT_PDMA_ENABLE_BUILTIN_TESTS)
+#ifdef RT_USING_MSH
 static int pdma_test_expect(rt_bool_t condition, const char* name,
                             int* passed, int* failed)
 {

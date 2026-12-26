@@ -34,6 +34,7 @@ comment "K230 Custom Configure Start"
 source "board/Kconfig"
 source "drivers/Kconfig"
 source "components/Kconfig"
+source "Kconfig.msh"
 
 source "testcase/kernel/Kconfig"
 

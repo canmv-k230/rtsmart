@@ -268,7 +268,7 @@ static int parse_config_descriptor(struct usbh_hubport *hport, struct usb_config
     return 0;
 }
 
-#if defined(RT_USING_MSH) && defined(CHERRY_USB_HOST_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 static void usbh_print_hubport_info(struct usbh_hubport *hport)
 {
     USB_LOG_RAW("Device Descriptor:\r\n");
@@ -894,7 +894,7 @@ void *usbh_find_class_instance(const char *devname)
     return NULL;
 }
 
-#if defined(RT_USING_MSH) && defined(CHERRY_USB_HOST_ENABLE_BUILTIN_CMD)
+#ifdef RT_USING_MSH
 static void lsusb_print_usage(void)
 {
     USB_LOG_RAW("Usage: lsusb [options]...\r\n");
