@@ -11,6 +11,9 @@ msh.c
 if GetDepend('RT_USING_DFS'):
     src += ['msh_file.c']
 
+if GetDepend('RT_USING_MEMHEAP'):
+    src += ['heap.c']
+
 CPPPATH = [cwd]
 
 group = DefineGroup('msh', src, depend = ['RT_USING_FINSH'], CPPPATH = CPPPATH)

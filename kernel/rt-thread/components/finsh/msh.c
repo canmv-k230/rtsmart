@@ -73,12 +73,18 @@ MSH_CMD_EXPORT_ALIAS(cmd_ps, ps, List threads in the system.);
 #ifdef RT_USING_HEAP
 int cmd_free(int argc, char **argv)
 {
-    extern void list_mem(void);
-    extern void list_memheap(void);
-
 #ifdef RT_USING_MEMHEAP_AS_HEAP
-    list_memheap();
+    extern void list_memory(rt_bool_t human);
+    rt_bool_t human = argc == 2 && strcmp(argv[1], "-h") == 0;
+
+    if (argc > 1 && !human)
+    {
+        rt_kprintf("Usage: free [-h]  (-h: human-readable sizes)\n");
+        return -RT_EINVAL;
+    }
+    list_memory(human);
 #else
+    extern void list_mem(void);
     list_mem();
 #endif
     return 0;

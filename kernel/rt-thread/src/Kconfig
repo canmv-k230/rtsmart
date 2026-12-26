@@ -284,6 +284,36 @@ menu "Memory Management"
         endif
     endchoice
 
+    config RT_USING_MEMHEAP_TRACE
+        bool "Trace live memheap allocations"
+        depends on RT_USING_MEMHEAP && RT_USING_FINSH
+        default n
+        help
+            Record caller, allocating thread and tick in each block header.
+            Use list_heap -s before a workload and list_heap -d afterwards.
+            This increases allocator overhead. Enable only for debugging.
+
+    config RT_USING_MEMHEAP_SMALL_POOLS
+        bool "Isolate small system allocations in dedicated heaps"
+        depends on RT_USING_MEMHEAP_AS_HEAP
+        default n
+        help
+            Reserve two regions of the system heap for requests up to 64 and
+            256 bytes. Requests spill into the general heap on exhaustion.
+            This reduces the maximum contiguous general allocation.
+
+    if RT_USING_MEMHEAP_SMALL_POOLS
+        config RT_MEMHEAP_POOL64_KB
+            int "Heap for allocations up to 64 bytes (KiB)"
+            range 1 16384
+            default 128
+
+        config RT_MEMHEAP_POOL256_KB
+            int "Heap for allocations from 65 to 256 bytes (KiB)"
+            range 1 16384
+            default 256
+    endif
+
     if RT_USING_SMALL_MEM
         config RT_USING_MEMTRACE
             bool "Enable memory trace"

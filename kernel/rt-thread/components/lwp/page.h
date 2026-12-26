@@ -29,7 +29,8 @@ int rt_page_ref_get(void *addr, uint32_t size_bits);
 
 int rt_pages_free(void *addr, uint32_t size_bits);
 
-void rt_pageinfo_dump(void);
+struct rt_memory_stats;
+void rt_page_get_stats(struct rt_memory_stats *stats);
 
 size_t rt_page_bits(size_t size);
 

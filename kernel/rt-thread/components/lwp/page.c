@@ -38,6 +38,8 @@ static size_t used_page_nr;
 static size_t used_page_nr_peak;
 
 static struct page *page_list[ARCH_PAGE_LIST_SIZE];
+/* Keep shell snapshots bounded even when the page pool is fragmented. */
+static size_t free_blocks[ARCH_PAGE_LIST_SIZE];
 
 RT_WEAK int rt_hw_clz(size_t n)
 {
@@ -81,6 +83,8 @@ RT_WEAK int rt_hw_ctz(size_t n)
 
 size_t rt_page_bits(size_t size)
 {
+    if (size <= ARCH_PAGE_SIZE)
+        return 0;
     int bit = sizeof(size_t) * 8 - rt_hw_clz(size) - 1;
 
     if ((size ^ (1UL << bit)) != 0)
@@ -88,10 +92,6 @@ size_t rt_page_bits(size_t size)
         bit++;
     }
     bit -= ARCH_PAGE_SHIFT;
-    if (bit < 0)
-    {
-        bit = 0;
-    }
     return bit;
 }
 
@@ -99,11 +99,11 @@ static struct page * addr_to_page(void *addr)
 {
     size_t off;
 
-    if (addr < page_addr)
+    if ((size_t)addr < (size_t)page_addr)
     {
         return 0;
     }
-    off = (size_t)((char*)addr - (char*)page_addr);
+    off = (size_t)addr - (size_t)page_addr;
     off >>= ARCH_PAGE_SHIFT;
     if (off >= page_nr)
     {
@@ -132,6 +132,7 @@ static inline struct page *buddy_get(struct page *p, uint32_t size_bits)
 
 static void page_remove(struct page *p, uint32_t size_bits)
 {
+    free_blocks[size_bits]--;
     if (p->pre)
     {
         p->pre->next = p->next;
@@ -151,6 +152,7 @@ static void page_remove(struct page *p, uint32_t size_bits)
 
 static void page_insert(struct page *p, uint32_t size_bits)
 {
+    free_blocks[size_bits]++;
     p->next = page_list[size_bits];
     if (p->next)
     {
@@ -161,38 +163,24 @@ static void page_insert(struct page *p, uint32_t size_bits)
     p->size_bits = size_bits;
 }
 
-static void _pages_ref_inc(struct page *p, uint32_t size_bits)
+static struct page *page_group_head(void *addr, uint32_t size_bits)
 {
-    struct page *page_head;
-    int idx;
+    struct page *head = RT_NULL;
 
-    /* find page group head */
-    idx = p - page_start;
-    if (idx < 0 || idx >= page_nr)
+    if (size_bits >= ARCH_PAGE_LIST_SIZE)
     {
-        return;
+        LOG_W("Page order out of range: order=%u addr=%p", (unsigned int)size_bits, addr);
+        return RT_NULL;
     }
-    idx = idx & ~((1UL << size_bits) - 1);
-
-    page_head = page_start + idx;
-    page_head->ref_cnt++;
-}
-
-static int _pages_ref_get(struct page *p, uint32_t size_bits)
-{
-    struct page *page_head;
-    int idx;
-
-    /* find page group head */
-    idx = p - page_start;
-    if (idx < 0 || idx >= page_nr)
+    if (addr_to_page(addr))
     {
-        return 0;
+        /* buddy_get() aligns absolute addresses, not offsets from page_addr. */
+        size_t bytes = 1UL << (ARCH_PAGE_SHIFT + size_bits);
+        head = addr_to_page((void *)RT_ALIGN_DOWN((size_t)addr, bytes));
     }
-    idx = idx & ~((1UL << size_bits) - 1);
-
-    page_head = page_start + idx;
-    return page_head->ref_cnt;
+    if (!head)
+        LOG_W("Invalid page address: addr=%p order=%u", addr, (unsigned int)size_bits);
+    return head;
 }
 
 static int _pages_free(struct page *p, uint32_t size_bits)
@@ -276,9 +264,9 @@ int rt_page_ref_get(void *addr, uint32_t size_bits)
     rt_base_t level;
     int ref;
 
-    p = addr_to_page(addr);
+    p = page_group_head(addr, size_bits);
     level = rt_hw_interrupt_disable();
-    ref = _pages_ref_get(p, size_bits);
+    ref = p ? p->ref_cnt : 0;
     rt_hw_interrupt_enable(level);
     return ref;
 }
@@ -288,9 +276,10 @@ void rt_page_ref_inc(void *addr, uint32_t size_bits)
     struct page *p;
     rt_base_t level;
 
-    p = addr_to_page(addr);
+    p = page_group_head(addr, size_bits);
     level = rt_hw_interrupt_disable();
-    _pages_ref_inc(p, size_bits);
+    if (p)
+        p->ref_cnt++;
     rt_hw_interrupt_enable(level);
 }
 
@@ -299,6 +288,8 @@ void *rt_pages_alloc(uint32_t size_bits)
     struct page *p;
     rt_base_t level;
 
+    if (size_bits >= ARCH_PAGE_LIST_SIZE)
+        return RT_NULL;
     level = rt_hw_interrupt_disable();
     p = _pages_alloc(size_bits);
     rt_hw_interrupt_enable(level);
@@ -310,6 +301,8 @@ int rt_pages_free(void *addr, uint32_t size_bits)
     struct page *p;
     int real_free = 0;
 
+    if (size_bits >= ARCH_PAGE_LIST_SIZE)
+        return 0;
     p = addr_to_page(addr);
     if (p)
     {
@@ -321,57 +314,98 @@ int rt_pages_free(void *addr, uint32_t size_bits)
     return real_free;
 }
 
-void list_page(void)
+#define PAGE_ADDR_LIMIT 64
+
+static void page_snapshot(struct rt_memory_stats *stats, size_t *counts, void **addresses)
 {
     int i;
-    size_t total = 0;
+    size_t saved = 0;
+    rt_base_t level = rt_hw_interrupt_disable();
 
-    rt_base_t level;
-    level = rt_hw_interrupt_disable();
+    stats->total = page_nr << ARCH_PAGE_SHIFT;
+    stats->used = used_page_nr << ARCH_PAGE_SHIFT;
+    stats->peak = used_page_nr_peak << ARCH_PAGE_SHIFT;
+    stats->largest = 0;
+    stats->free_blocks = 0;
 
     for (i = 0; i < ARCH_PAGE_LIST_SIZE; i++)
     {
-        struct page *p = page_list[i];
+        if (counts)
+            counts[i] = free_blocks[i];
+        if (!free_blocks[i])
+            continue;
 
-        rt_kprintf("level %d ", i);
-
-        while (p)
+        stats->largest = 1UL << (ARCH_PAGE_SHIFT + i);
+        stats->free_blocks += free_blocks[i];
+        if (addresses)
         {
-            total += (1UL << i);
-            rt_kprintf("[0x%08p]", page_to_addr(p));
-            p = p->next;
+            struct page *p;
+            for (p = page_list[i]; p && saved < PAGE_ADDR_LIMIT; p = p->next)
+                addresses[saved++] = page_to_addr(p);
         }
-        rt_kprintf("\n");
     }
     rt_hw_interrupt_enable(level);
-    rt_kprintf("free pages is %08x\n", total);
-    rt_kprintf("used pages is %08x\n", used_page_nr);
-    rt_kprintf("max used pages is %08x\n", used_page_nr_peak);
-    rt_kprintf("max used pages memory is %ld bytes\n", used_page_nr_peak * PAGE_SIZE);
-    rt_kprintf("-------------------------------\n");
 }
-MSH_CMD_EXPORT(list_page, show page info);
+
+void rt_page_get_stats(struct rt_memory_stats *stats)
+{
+    page_snapshot(stats, RT_NULL, RT_NULL);
+}
+
+static int list_page(int argc, char **argv)
+{
+    struct rt_memory_stats stats;
+    size_t counts[ARCH_PAGE_LIST_SIZE];
+    void *addresses[PAGE_ADDR_LIMIT];
+    size_t shown = 0;
+    int i;
+    rt_bool_t verbose = argc == 2 && rt_strncmp(argv[1], "-a", 3) == 0;
+
+    if (argc > 1 && !verbose)
+    {
+        rt_kprintf("Usage: list_page [-a]  (-a: first %d free block addresses)\n", PAGE_ADDR_LIMIT);
+        return -RT_EINVAL;
+    }
+    page_snapshot(&stats, counts, verbose ? addresses : RT_NULL);
+    rt_kprintf("Pages (%lu B): total %lu  used %lu  free %lu  peak %lu\n",
+               (unsigned long)ARCH_PAGE_SIZE, (unsigned long)(stats.total >> ARCH_PAGE_SHIFT),
+               (unsigned long)(stats.used >> ARCH_PAGE_SHIFT),
+               (unsigned long)((stats.total - stats.used) >> ARCH_PAGE_SHIFT),
+               (unsigned long)(stats.peak >> ARCH_PAGE_SHIFT));
+    rt_kprintf("Free blocks: %lu  Largest: %lu KiB\n",
+               (unsigned long)stats.free_blocks, (unsigned long)(stats.largest >> 10));
+    if (!stats.free_blocks)
+        return 0;
+
+    rt_kprintf("Order  Block (KiB)  Blocks  Free pages  Free (KiB)\n");
+    for (i = 0; i < ARCH_PAGE_LIST_SIZE; i++)
+    {
+        unsigned long block_kib;
+        size_t j;
+
+        if (!counts[i])
+            continue;
+        block_kib = (1UL << (ARCH_PAGE_SHIFT + i)) >> 10;
+        rt_kprintf("%5d %12lu %7lu %11lu %11lu\n", i, block_kib,
+                   (unsigned long)counts[i], (unsigned long)counts[i] << i,
+                   block_kib * counts[i]);
+        for (j = 0; verbose && j < counts[i] && shown < PAGE_ADDR_LIMIT; j++)
+        {
+            rt_kprintf("      0x%08lx\n", (unsigned long)addresses[shown++]);
+        }
+    }
+    if (verbose && shown < stats.free_blocks)
+        rt_kprintf("%lu more addresses omitted\n", (unsigned long)(stats.free_blocks - shown));
+    return 0;
+}
+MSH_CMD_EXPORT(list_page, show buddy page usage and free blocks);
 
 void rt_page_get_info(size_t *total_nr, size_t *free_nr)
 {
-    int i;
-    size_t total_free = 0;
-    rt_base_t level;
-
-    level = rt_hw_interrupt_disable();
-    for (i = 0; i < ARCH_PAGE_LIST_SIZE; i++)
-    {
-        struct page *p = page_list[i];
-
-        while (p)
-        {
-            total_free += (1UL << i);
-            p = p->next;
-        }
-    }
-    rt_hw_interrupt_enable(level);
+    rt_base_t level = rt_hw_interrupt_disable();
     *total_nr = page_nr;
-    *free_nr = total_free;
+    *free_nr = page_nr - used_page_nr;
+    rt_hw_interrupt_enable(level);
 }
 
 void rt_page_init(rt_region_t reg)
@@ -415,6 +449,7 @@ void rt_page_init(rt_region_t reg)
     for (i = 0; i < ARCH_PAGE_LIST_SIZE; i++)
     {
         page_list[i] = 0;
+        free_blocks[i] = 0;
     }
 
     /* add pages to free list */

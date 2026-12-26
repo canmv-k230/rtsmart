@@ -307,6 +307,9 @@ ENV_C = r"""
 #ifdef TEST_USE_REAL_MEMHEAP
 #include <page.h>
 #endif
+#ifdef RT_USING_MODULE
+#include <dlmodule.h>
+#endif
 
 struct rt_custom_object
 {
@@ -621,8 +624,8 @@ void harness_simulate_signal_wakeup(struct test_thread_ctrl *ctrl, rt_err_t err_
 /* IPC stubs */
 rt_err_t rt_sem_init(rt_sem_t sem, const char *name, rt_uint32_t value, rt_uint8_t flag)
 {
-    (void)name; (void)flag;
-    sem->parent.parent.type = RT_Object_Class_Semaphore | RT_Object_Class_Static;
+    (void)flag;
+    rt_object_init(&sem->parent.parent, RT_Object_Class_Semaphore, name);
     sem->value = (rt_uint16_t)value;
     (void)get_host_mutex(sem);
     return RT_EOK;
@@ -630,15 +633,17 @@ rt_err_t rt_sem_init(rt_sem_t sem, const char *name, rt_uint32_t value, rt_uint8
 
 rt_err_t rt_sem_detach(rt_sem_t sem)
 {
+    rt_object_detach(&sem->parent.parent);
     release_host_mutex(sem);
     return RT_EOK;
 }
 
 rt_err_t rt_sem_take(rt_sem_t sem, rt_int32_t time)
 {
-    (void)time;
     /* memheap.c takes its semaphore; verify interrupts are enabled. */
     assert(tls_irq_depth == 0);
+    if (time == 0)
+        return pthread_mutex_trylock(get_host_mutex(sem)) ? -RT_ETIMEOUT : RT_EOK;
     pthread_mutex_lock(get_host_mutex(sem));
     return RT_EOK;
 }
@@ -759,6 +764,14 @@ void rt_object_init(struct rt_object *object, enum rt_object_class_type type, co
     strncpy(object->name, name ? name : "", RT_NAME_MAX - 1);
     object->name[RT_NAME_MAX - 1] = '\0';
     rt_list_init(&object->list);
+#ifdef RT_USING_MODULE
+    struct rt_dlmodule *module = dlmodule_self();
+    if (module) {
+        rt_list_insert_after(&module->object_list, &object->list);
+        object->module_id = module;
+        return;
+    }
+#endif
     if (type == RT_Object_Class_MemHeap) {
         rt_list_insert_after(&g_memheap_info.object_list, &object->list);
     }
@@ -766,6 +779,7 @@ void rt_object_init(struct rt_object *object, enum rt_object_class_type type, co
 
 void rt_object_detach(rt_object_t object)
 {
+    object->type = 0;
     rt_list_remove(&object->list);
 }
 

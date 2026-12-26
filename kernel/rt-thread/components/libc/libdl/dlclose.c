@@ -22,16 +22,25 @@ int dlclose(void *handle)
     module = (struct rt_dlmodule *)handle;
 
     rt_enter_critical();
-    module->nref--;
-    if (module->nref <= 0)
+    if (module->nref == 0)
     {
         rt_exit_critical();
-
-        dlmodule_destroy(module);
+        return RT_FALSE;
     }
-    else
+    if (--module->nref != 0)
     {
         rt_exit_critical();
+        return RT_TRUE;
+    }
+    rt_exit_critical();
+
+    if (dlmodule_destroy(module) != RT_EOK)
+    {
+        /* Keep the last handle valid so the caller can retry close. */
+        rt_enter_critical();
+        module->nref++;
+        rt_exit_critical();
+        return RT_FALSE;
     }
 
     return RT_TRUE;

@@ -116,8 +116,10 @@ static void test_memheap_realloc(void)
 static void test_memheap_detach(void)
 {
     /* test end */
-    rt_memheap_detach(&heap1);
-    rt_free_align((void *)ptr_start);
+    rt_err_t result = rt_memheap_detach(&heap1);
+    uassert_false(result);
+    if (result == RT_EOK)
+        rt_free_align((void *)ptr_start);
     uassert_not_null(ptr_start);
 }
 

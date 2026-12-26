@@ -931,7 +931,32 @@ typedef struct rt_messagequeue *rt_mq_t;
  * heap & partition
  */
 
+/* Pool snapshot. Sizes are in bytes, including allocator overhead in used. */
+struct rt_memory_stats
+{
+    rt_size_t total;
+    rt_size_t used;
+    rt_size_t peak;
+    rt_size_t largest;
+    rt_size_t free_blocks;
+};
+
 #ifdef RT_USING_MEMHEAP
+#define RT_MEMHEAP_USED         0x01
+#define RT_MEMHEAP_IS_USED(i)   ((i)->magic & RT_MEMHEAP_USED)
+#define RT_MEMHEAP_SIZE         RT_ALIGN(sizeof(struct rt_memheap_item), RT_ALIGN_SIZE)
+#define RT_MEMHEAP_ITEM_SIZE(i) ((rt_ubase_t)(i)->next - (rt_ubase_t)(i) - RT_MEMHEAP_SIZE)
+
+#ifdef RT_USING_MEMHEAP_TRACE
+struct rt_memheap_trace
+{
+    rt_ubase_t              caller;
+    rt_tick_t               tick;
+    rt_uint32_t             epoch;
+    char                    thread[RT_NAME_MAX + 1];
+};
+#endif
+
 /**
  * memory item on the heap
  */
@@ -945,6 +970,9 @@ struct rt_memheap_item
 
     struct rt_memheap_item *next_free;                  /**< next free memheap item */
     struct rt_memheap_item *prev_free;                  /**< prev free memheap item */
+#ifdef RT_USING_MEMHEAP_TRACE
+    struct rt_memheap_trace trace;
+#endif
 };
 
 /**
@@ -966,6 +994,9 @@ struct rt_memheap
     struct rt_memheap_item  free_header;                /**< free block list header */
 
     struct rt_semaphore     lock;                       /**< semaphore lock */
+#ifdef RT_USING_MEMHEAP_TRACE
+    rt_uint32_t             trace_epoch;
+#endif
 };
 #endif
 

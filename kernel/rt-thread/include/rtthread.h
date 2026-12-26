@@ -293,7 +293,15 @@ rt_err_t rt_memheap_init(struct rt_memheap *memheap,
                          const char        *name,
                          void              *start_addr,
                          rt_size_t         size);
+/* On -RT_EBUSY, rt_malloc fallback blocks still depend on the backing store. */
 rt_err_t rt_memheap_detach(struct rt_memheap *heap);
+rt_err_t rt_memheap_get_stats(struct rt_memheap *heap, struct rt_memory_stats *stats);
+/* Indexed snapshots return -RT_EEMPTY at the end of the registry. */
+rt_err_t rt_memheap_get_stats_at(rt_size_t index, char name[RT_NAME_MAX + 1],
+                                 struct rt_memory_stats *stats);
+/* name may be RT_NULL. On success the caller must release (*result)->lock. */
+rt_err_t rt_memheap_try_take_at(rt_size_t index, char name[RT_NAME_MAX + 1],
+                                struct rt_memheap **result);
 void *rt_memheap_alloc(struct rt_memheap *heap, rt_size_t size);
 void *rt_memheap_realloc(struct rt_memheap *heap, void *ptr, rt_size_t newsize);
 void rt_memheap_free(void *ptr);

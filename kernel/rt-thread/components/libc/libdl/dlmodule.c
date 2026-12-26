@@ -263,6 +263,8 @@ rt_err_t dlmodule_destroy(struct rt_dlmodule* module)
     {
         rt_enter_critical();
         module->cleanup_func(module);
+        /* A failed detach can leave the module pending a retry. */
+        module->cleanup_func = RT_NULL;
         rt_exit_critical();
     }
 
@@ -318,8 +320,18 @@ rt_err_t dlmodule_destroy(struct rt_dlmodule* module)
 #endif
 #ifdef RT_USING_MEMHEAP
                 case RT_Object_Class_MemHeap:
-                    rt_memheap_detach((struct rt_memheap*)object);
+                {
+                    rt_err_t ret = rt_memheap_detach((struct rt_memheap *)object);
+                    if (ret != RT_EOK)
+                    {
+                        LOG_E("Cannot detach heap %.*s: %d", RT_NAME_MAX, object->name, (int)ret);
+                        return ret;
+                    }
+                    /* Detach also removes the heap's semaphore, which may
+                     * have been the saved next node. */
+                    node = module->object_list.next;
                     break;
+                }
 #endif
 #ifdef RT_USING_MEMPOOL
                 case RT_Object_Class_MemPool:

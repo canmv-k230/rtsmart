@@ -38,6 +38,9 @@
 
 #ifdef RT_USING_FINSH
 #include <finsh.h>
+#ifdef RT_USING_USERSPACE
+#include <page.h>
+#endif
 #ifdef RT_BOARD_CHIP_K230
 #include "sdk_version.h"
 #endif
@@ -601,56 +604,84 @@ MSH_CMD_EXPORT(list_msgqueue, list message queue in system);
 #endif
 
 #ifdef RT_USING_MEMHEAP
+static void format_size(char *buf, rt_size_t len, rt_size_t bytes, rt_bool_t human)
+{
+    static const char *units[] = {"B", "KiB", "MiB", "GiB"};
+    unsigned long value = bytes;
+    unsigned int fraction = 0;
+    int unit = 0;
+
+    while (human && value >= 1024 && unit < 3)
+    {
+        fraction = (value % 1024) * 10 / 1024;
+        value /= 1024;
+        unit++;
+    }
+    if (unit)
+        rt_snprintf(buf, len, "%lu.%u%s", value, fraction, units[unit]);
+    else
+        rt_snprintf(buf, len, "%lu%s", value, human ? units[0] : "");
+}
+
+static void show_memory_row(const char *name, const struct rt_memory_stats *s, rt_bool_t human)
+{
+    char total[24], used[24], avail[24], peak[24], largest[24];
+    unsigned int pct = s->total ? (rt_uint64_t)s->used * 100 / s->total : 0;
+
+    format_size(total, sizeof(total), s->total, human);
+    format_size(used, sizeof(used), s->used, human);
+    format_size(avail, sizeof(avail), s->total - s->used, human);
+    format_size(peak, sizeof(peak), s->peak, human);
+    format_size(largest, sizeof(largest), s->largest, human);
+    rt_kprintf("%-9.*s %10s %10s %10s %10s %10s %7lu %3u%%\n", RT_NAME_MAX, name,
+               total, used, avail, peak, largest, (unsigned long)s->free_blocks, pct);
+}
+
+static void show_heaps(rt_bool_t summary, rt_bool_t human)
+{
+    rt_size_t index;
+
+    if (!summary)
+    {
+        rt_kprintf("%-*.s  pool size  max used size available size\n", RT_NAME_MAX, "memheap");
+        object_split(RT_NAME_MAX);
+        rt_kprintf(" ---------- ------------- --------------\n");
+    }
+    for (index = 0; ; index++)
+    {
+        char name[RT_NAME_MAX + 1];
+        struct rt_memory_stats stats;
+        rt_err_t ret = rt_memheap_get_stats_at(index, name, &stats);
+        if (ret == -RT_EEMPTY)
+            break;
+        if (ret != RT_EOK)
+            rt_kprintf("%s: busy\n", name);
+        else if (summary)
+            show_memory_row(name, &stats, human);
+        else
+            rt_kprintf("%-*s %-10lu %-13lu %-5lu\n", RT_NAME_MAX, name,
+                       (unsigned long)stats.total, (unsigned long)stats.peak,
+                       (unsigned long)(stats.total - stats.used));
+    }
+}
+
+void list_memory(rt_bool_t human)
+{
+    rt_kprintf("%-9s %10s %10s %10s %10s %10s %7s %4s\n",
+               human ? "Pool" : "Pool (B)", "Total", "Used", "Free", "Peak", "Largest", "Blocks", "Use%");
+    show_heaps(RT_TRUE, human);
+#ifdef RT_USING_USERSPACE
+    {
+        struct rt_memory_stats stats;
+        rt_page_get_stats(&stats);
+        show_memory_row("pages", &stats, human);
+    }
+#endif
+}
+
 long list_memheap(void)
 {
-    rt_ubase_t level;
-    list_get_next_t find_arg;
-    rt_list_t *obj_list[LIST_FIND_OBJ_NR];
-    rt_list_t *next = (rt_list_t*)RT_NULL;
-
-    int maxlen;
-    const char *item_title = "memheap";
-
-    list_find_init(&find_arg, RT_Object_Class_MemHeap, obj_list, sizeof(obj_list)/sizeof(obj_list[0]));
-
-    maxlen = RT_NAME_MAX;
-
-    rt_kprintf("%-*.s  pool size  max used size available size\n", maxlen, item_title); object_split(maxlen);
-    rt_kprintf(      " ---------- ------------- --------------\n");
-    do
-    {
-        next = list_get_next(next, &find_arg);
-        {
-            int i;
-            for (i = 0; i < find_arg.nr_out; i++)
-            {
-                struct rt_object *obj;
-                struct rt_memheap *mh;
-
-                obj = rt_list_entry(obj_list[i], struct rt_object, list);
-                level = rt_hw_interrupt_disable();
-                if ((obj->type & ~RT_Object_Class_Static) != find_arg.type)
-                {
-                    rt_hw_interrupt_enable(level);
-                    continue;
-                }
-
-                rt_hw_interrupt_enable(level);
-
-                mh = (struct rt_memheap *)obj;
-
-                rt_kprintf("%-*.*s %-010d %-013d %-05d\n",
-                        maxlen, RT_NAME_MAX,
-                        mh->parent.name,
-                        mh->pool_size,
-                        mh->max_used_size,
-                        mh->available_size);
-
-            }
-        }
-    }
-    while (next != (rt_list_t*)RT_NULL);
-
+    show_heaps(RT_FALSE, RT_FALSE);
     return 0;
 }
 MSH_CMD_EXPORT(list_memheap, list memory heap in system);

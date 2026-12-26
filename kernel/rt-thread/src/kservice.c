@@ -1640,47 +1640,30 @@ RTM_EXPORT(rt_kprintf);
  * specified alignment size.
  *
  * @param size the allocated memory block size
- * @param align the alignment size
+ * @param align the alignment size (nonzero power of two)
  *
  * @return the allocated memory block on successful, otherwise returns RT_NULL
  */
 void *rt_malloc_align(rt_size_t size, rt_size_t align)
 {
-    void *ptr = RT_NULL;
-    void *align_ptr = RT_NULL;
-    int uintptr_size = 0;
-    rt_size_t align_size = 0;
+    void *ptr;
+    rt_ubase_t aligned;
 
-    /* sizeof pointer */
-    uintptr_size = sizeof(void*);
-    uintptr_size -= 1;
+    if (!align || (align & (align - 1)))
+        return RT_NULL;
+    if (align < sizeof(void *))
+        align = sizeof(void *);
+    if (size > (rt_size_t)-1 - align)
+        return RT_NULL;
 
-    /* align the alignment size to uintptr size byte */
-    align = ((align + uintptr_size) & ~uintptr_size);
-
-    /* get total aligned size */
-    align_size = ((size + uintptr_size) & ~uintptr_size) + align;
-    /* allocate memory block from heap */
-    ptr = rt_malloc(align_size);
-    if (ptr != RT_NULL)
-    {
-        /* the allocated memory block is aligned */
-        if (((rt_ubase_t)ptr & (align - 1)) == 0)
-        {
-            align_ptr = (void *)((rt_ubase_t)ptr + align);
-        }
-        else
-        {
-            align_ptr = (void *)(((rt_ubase_t)ptr + (align - 1)) & ~(align - 1));
-        }
-
-        /* set the pointer before alignment pointer to the real pointer */
-        *((rt_ubase_t *)((rt_ubase_t)align_ptr - sizeof(void *))) = (rt_ubase_t)ptr;
-
-        ptr = align_ptr;
-    }
-
-    return ptr;
+    /* rt_malloc returns a pointer-aligned block. One alignment unit covers
+     * both the saved pointer and any remaining padding. */
+    ptr = rt_malloc(size + align);
+    if (!ptr)
+        return RT_NULL;
+    aligned = RT_ALIGN((rt_ubase_t)ptr + sizeof(void *), align);
+    ((rt_ubase_t *)aligned)[-1] = (rt_ubase_t)ptr;
+    return (void *)aligned;
 }
 RTM_EXPORT(rt_malloc_align);
 
