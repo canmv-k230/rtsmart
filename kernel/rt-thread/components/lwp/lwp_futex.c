@@ -19,6 +19,9 @@ struct rt_futex
 {
     int *uaddr;
     rt_list_t waiting_thread;
+    /* node.data holds &lwp->address_search_head while linked in the AVL tree,
+     * and is set to RT_NULL once unlinked so deferred futex_destory() (e.g.
+     * from a forked child after the parent lwp exits) never touches the tree. */
     struct lwp_avl_struct node;
     struct rt_object *custom_obj;
 };
@@ -83,8 +86,12 @@ rt_err_t futex_destory(void *data)
     if (futex)
     {
         level = rt_hw_interrupt_disable();
-        /* remove futex from futext avl */
-        lwp_avl_remove(&futex->node, (struct lwp_avl_struct **)futex->node.data);
+        /* remove futex from futex avl if still linked (node.data != RT_NULL) */
+        if (futex->node.data)
+        {
+            lwp_avl_remove(&futex->node, (struct lwp_avl_struct **)futex->node.data);
+            futex->node.data = RT_NULL;
+        }
         rt_hw_interrupt_enable(level);
 
         /* release object */
@@ -140,10 +147,50 @@ static struct rt_futex *futex_get(void *uaddr, struct rt_lwp *lwp)
     return futex;
 }
 
-int futex_wait(struct rt_futex *futex, int value, const struct timespec *timeout)
+/* Caller holds _futex_lock with interrupts enabled. */
+static void futex_cleanup_if_empty(int *uaddr, struct rt_lwp *lwp)
+{
+    struct rt_futex *futex;
+    struct rt_object *custom_obj = RT_NULL;
+    rt_base_t level;
+
+    if (!lwp)
+    {
+        return;
+    }
+
+    futex = futex_get(uaddr, lwp);
+    if (futex == RT_NULL)
+    {
+        return;
+    }
+
+    level = rt_hw_interrupt_disable();
+    if (rt_list_isempty(&(futex->waiting_thread)))
+    {
+        if (futex->node.data)
+        {
+            /* Detach and clear node.data before dropping the LWP object ref so
+             * a later futex_destory() cannot dereference a freed parent lwp. */
+            lwp_avl_remove(&futex->node, (struct lwp_avl_struct **)futex->node.data);
+            futex->node.data = RT_NULL;
+        }
+        custom_obj = futex->custom_obj;
+    }
+    rt_hw_interrupt_enable(level);
+
+    if (custom_obj != RT_NULL)
+    {
+        (void)lwp_user_object_delete(lwp, custom_obj);
+    }
+}
+
+int futex_wait(struct rt_futex *futex, int value, const struct timespec *timeout,
+               struct rt_lwp *lwp)
 {
     rt_base_t level = 0;
     rt_err_t ret = -RT_EINTR;
+    int *uaddr = futex->uaddr;
 
     if (*(futex->uaddr) == value)
     {
@@ -154,14 +201,20 @@ int futex_wait(struct rt_futex *futex, int value, const struct timespec *timeout
 
         if (ret < 0)
         {
-            rt_mutex_release(&_futex_lock);
             rt_hw_interrupt_enable(level);
+            futex_cleanup_if_empty(uaddr, lwp);
+            rt_mutex_release(&_futex_lock);
             rt_set_errno(EINTR);
             return -EINTR;
         }
 
         /* add into waiting thread list */
         rt_list_insert_before(&(futex->waiting_thread), &(thread->tlist));
+
+        /* Assume signal interruption until futex_wake() (RT_EOK) or the thread
+         * timer (-RT_ETIMEOUT) sets another status. Must happen before starting
+         * the timer, releasing _futex_lock, and re-enabling interrupts. */
+        thread->error = -RT_EINTR;
 
         /* with timeout */
         if (timeout)
@@ -181,6 +234,18 @@ int futex_wait(struct rt_futex *futex, int value, const struct timespec *timeout
         rt_schedule();
 
         ret = thread->error;
+        /* futex_wake() already runs futex_cleanup_if_empty() under _futex_lock
+         * before waking with RT_EOK; only timeout/signal/exit wakeups need to
+         * re-acquire _futex_lock to clean up a potentially empty futex. */
+        if (ret != RT_EOK)
+        {
+            if (rt_mutex_take(&_futex_lock, RT_WAITING_FOREVER) == RT_EOK)
+            {
+                futex_cleanup_if_empty(uaddr, lwp);
+                rt_mutex_release(&_futex_lock);
+            }
+        }
+
         if (ret == -RT_ETIMEOUT)
         {
             rt_set_errno(ETIMEDOUT);
@@ -199,6 +264,7 @@ int futex_wait(struct rt_futex *futex, int value, const struct timespec *timeout
     }
     else
     {
+        futex_cleanup_if_empty(uaddr, lwp);
         rt_mutex_release(&_futex_lock);
         ret = -EAGAIN;
         rt_set_errno(EAGAIN);
@@ -207,9 +273,10 @@ int futex_wait(struct rt_futex *futex, int value, const struct timespec *timeout
     return ret;
 }
 
-int futex_wake(struct rt_futex *futex, int number)
+int futex_wake(struct rt_futex *futex, int number, struct rt_lwp *lwp)
 {
     int woken = 0;
+    int *uaddr = futex->uaddr;
     rt_base_t level = rt_hw_interrupt_disable();
     while (!rt_list_isempty(&(futex->waiting_thread)) && number)
     {
@@ -226,8 +293,9 @@ int futex_wake(struct rt_futex *futex, int number)
 
         number--;
     }
-    rt_mutex_release(&_futex_lock);
     rt_hw_interrupt_enable(level);
+    futex_cleanup_if_empty(uaddr, lwp);
+    rt_mutex_release(&_futex_lock);
 
     /* do schedule */
     if (woken)
@@ -325,7 +393,7 @@ int sys_futex(int *uaddr, int op, int val, const struct timespec *timeout,
     switch (command)
     {
     case FUTEX_WAIT:
-        ret = futex_wait(futex, val, timeout);
+        ret = futex_wait(futex, val, timeout, lwp);
         /* _futex_lock is released by futex_wait */
         break;
 
@@ -336,7 +404,7 @@ int sys_futex(int *uaddr, int op, int val, const struct timespec *timeout,
         }
         else
         {
-            ret = futex_wake(futex, val);
+            ret = futex_wake(futex, val, lwp);
             /* _futex_lock is released by futex_wake */
         }
         break;
@@ -348,7 +416,7 @@ int sys_futex(int *uaddr, int op, int val, const struct timespec *timeout,
         }
         else
         {
-            ret = futex_wake(futex, 1);
+            ret = futex_wake(futex, 1, lwp);
             /* _futex_lock is released by futex_wake */
         }
         break;

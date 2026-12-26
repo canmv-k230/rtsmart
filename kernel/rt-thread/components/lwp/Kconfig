@@ -32,7 +32,7 @@ if RT_USING_LWP
 
     config LWP_TID_MAX_NR
         int "The maximum number of lwp thread id"
-        default 64
+        default 128
 
     config LWP_ENABLE_ASID
         bool "The switch of ASID feature"

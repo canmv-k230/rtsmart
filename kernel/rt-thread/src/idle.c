@@ -20,6 +20,9 @@
 #include "rtdef.h"
 #include <rthw.h>
 #include <rtthread.h>
+#ifdef RT_USING_USERSPACE
+#include <page.h>
+#endif
 
 #ifdef RT_USING_MODULE
 #include <dlmodule.h>
@@ -285,7 +288,18 @@ static void rt_defunct_execute(void)
             rt_hw_interrupt_enable(lock);
 #ifdef RT_USING_HEAP
             /* release thread's stack */
+#ifdef RT_USING_USERSPACE
+            if ((thread->flags & RT_THREAD_FLAG_STACK_PAGES) != 0U)
+            {
+                rt_pages_free(thread->stack_addr, rt_page_bits(thread->stack_size));
+            }
+            else
+            {
+                RT_KERNEL_FREE(thread->stack_addr);
+            }
+#else
             RT_KERNEL_FREE(thread->stack_addr);
+#endif
             /* delete thread object */
             rt_object_delete((rt_object_t)thread);
 #endif

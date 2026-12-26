@@ -30,6 +30,9 @@
 
 #include <rthw.h>
 #include <rtthread.h>
+#ifdef RT_USING_USERSPACE
+#include <page.h>
+#endif
 
 #ifdef RT_USING_HOOK
 static void (*rt_thread_suspend_hook)(rt_thread_t thread);
@@ -419,14 +422,32 @@ rt_thread_t rt_thread_create(const char *name,
                              rt_uint32_t tick)
 {
     struct rt_thread *thread;
-    void *stack_start;
+    void *stack_start = RT_NULL;
+#ifdef RT_USING_USERSPACE
+    rt_bool_t stack_from_pages = RT_FALSE;
+#endif
 
     thread = (struct rt_thread *)rt_object_allocate(RT_Object_Class_Thread,
                                                     name);
     if (thread == RT_NULL)
         return RT_NULL;
 
-    stack_start = (void *)RT_KERNEL_MALLOC(stack_size);
+#ifdef RT_USING_USERSPACE
+    /* Allocate large power-of-2 kernel stacks (e.g., 128 KB LWP stacks) from
+     * the buddy page allocator so small rt_memheap objects cannot fragment them. */
+    if (stack_size >= 0x10000U && (stack_size & (stack_size - 1U)) == 0U)
+    {
+        stack_start = rt_pages_alloc(rt_page_bits(stack_size));
+        if (stack_start != RT_NULL)
+        {
+            stack_from_pages = RT_TRUE;
+        }
+    }
+#endif
+    if (stack_start == RT_NULL)
+    {
+        stack_start = (void *)RT_KERNEL_MALLOC(stack_size);
+    }
     if (stack_start == RT_NULL)
     {
         /* allocate stack failure */
@@ -443,6 +464,13 @@ rt_thread_t rt_thread_create(const char *name,
                     stack_size,
                     priority,
                     tick);
+
+#ifdef RT_USING_USERSPACE
+    if (stack_from_pages)
+    {
+        thread->flags |= RT_THREAD_FLAG_STACK_PAGES;
+    }
+#endif
 
     return thread;
 }
