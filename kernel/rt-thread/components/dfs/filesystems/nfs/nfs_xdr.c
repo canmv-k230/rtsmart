@@ -493,7 +493,7 @@ xdr_GETATTR3res(register XDR *xdrs, GETATTR3res *objp)
 			return (FALSE);
 		break;
 	default :
-		return (FALSE);
+		break;		/* nothing follows an error */
 	}
 	return (TRUE);
 }

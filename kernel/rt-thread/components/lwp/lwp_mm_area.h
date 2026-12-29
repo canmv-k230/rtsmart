@@ -29,6 +29,7 @@ enum
     MM_AREA_TYPE_SHM,      /* mm_area physical address is shared memory */
     MM_AREA_TYPE_DATA,     /* mm_area physical address is alloced from page manager for data */
     MM_AREA_TYPE_TEXT,     /* mm_area physical address is alloced from page manager for text */
+    MM_AREA_TYPE_FILE,     /* mm_area physical address is the pages of a mapped file (dfs_mmap.c) */
     MM_AREA_TYPE_UNKNOW,
 };
 
@@ -38,6 +39,10 @@ struct rt_mm_area_struct
     size_t size;
     int type;
     size_t unmap_all_addr;
+    /* MM_AREA_TYPE_FILE, which has a reference on the map and on each page */
+    struct dfs_map *map;
+    size_t file_page;      /* page of the file that is at addr */
+    int read_only;
 };
 
 int lwp_map_area_insert(struct lwp_avl_struct **avl_tree, size_t addr, size_t size, int ma_type);

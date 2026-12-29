@@ -1,117 +1,62 @@
 /* Copyright (c) 2022, Canaan Bright Sight Co., Ltd
  *
 */
-#include <rthw.h>
 #include <rtthread.h>
 #include <rtdevice.h>
 
 #include <dfs.h>
 #include <dfs_fs.h>
 #include <dfs_file.h>
+#include <dfs_common.h>
 
 #ifdef RT_USING_DFS_PROCFS
 #ifdef RT_USING_PROC
 
-struct proc_dirent
-{
-    rt_proc_entry_t *entrys;
-    rt_uint16_t read_index;
-    rt_uint16_t device_count;
-};
-
-int dfs_proc_fs_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
-{
-    return RT_EOK;
-}
-
-int dfs_proc_fs_close(struct dfs_fd *file)
-{
-    rt_err_t result;
-    rt_proc_entry_t entry_id;
-
-    RT_ASSERT(file != RT_NULL);
-    RT_ASSERT(file->fnode->ref_count > 0);
-
-    if (file->fnode->ref_count > 1)
-    {
-        return 0;
-    }
-
-    if (file->fnode->type == FT_DIRECTORY)
-    {
-        struct proc_dirent *root_dirent;
-
-        root_dirent = (struct proc_dirent *)file->fnode->data;
-        RT_ASSERT(root_dirent != RT_NULL);
-
-        /* release dirent */
-        rt_free(root_dirent);
-        return RT_EOK;
-    }
-
-    entry_id = (rt_proc_entry_t)file->fnode->data;
-    RT_ASSERT(entry_id != RT_NULL);
-    file->fnode->data = RT_NULL;
-
-    return RT_EOK;
-
-}
+/*
+ * File operations
+ */
 
 int dfs_proc_fs_open(struct dfs_fd *file)
 {
     rt_err_t result;
     rt_proc_entry_t entry;
-    rt_base_t level;
     RT_ASSERT(file->fnode->ref_count > 0);
 
     if (file->fnode->ref_count > 1)
     {
+        if ((file->flags & O_CREAT) && (file->flags & (O_EXCL | O_DIRECTORY)))
+            return -EEXIST;
+        if (file->fnode->type == FT_DIRECTORY)
+        {
+            if (!(file->flags & O_DIRECTORY))
+                return -ENODEV;
+            if ((file->flags & O_ACCMODE) != O_RDONLY)
+                return -EISDIR;
+        }
+        else if (file->flags & O_DIRECTORY)
+        {
+            return -ENOTDIR;
+        }
         file->pos = 0;
         return 0;
     }
 
     /* open root directory */
-    if ((file->fnode->path[0] == '/') && (file->fnode->path[1] == '\0') &&
-        (file->flags & O_DIRECTORY))
+    if ((file->fnode->path[0] == '/') && (file->fnode->path[1] == '\0'))
     {
-        struct rt_object *object;
-        struct rt_list_node *node;
-        struct rt_object_information *information;
-        struct proc_dirent *root_dirent;
-        rt_uint32_t count = 0;
+        if ((file->flags & O_CREAT) && (file->flags & (O_EXCL | O_DIRECTORY)))
+            return -EEXIST;
+        if (!(file->flags & O_DIRECTORY))
+            return -ENODEV;
+        if ((file->flags & O_ACCMODE) != O_RDONLY)
+            return -EISDIR;
+        file->fnode->type = FT_DIRECTORY;
+        return 0;
+    }
 
-        /* disable interrupt */
-        level = rt_hw_interrupt_disable();
-
-        information = rt_object_get_information(RT_Object_Class_Proc);
-        RT_ASSERT(information != RT_NULL);
-        for (node = information->object_list.next; node != &(information->object_list); node = node->next)
-        {
-            count ++;
-        }
-
-        root_dirent = (struct proc_dirent *)rt_malloc(sizeof(struct proc_dirent) +
-                      count * sizeof(rt_proc_entry_t));
-        if (root_dirent != RT_NULL)
-        {
-            root_dirent->entrys = (rt_proc_entry_t *)(root_dirent + 1);
-            root_dirent->read_index = 0;
-            root_dirent->device_count = count;
-            count = 0;
-            /* get all proc entry  node */
-            for (node = information->object_list.next; node != &(information->object_list); node = node->next)
-            {
-                object = rt_list_entry(node, struct rt_object, list);
-                root_dirent->entrys[count] = (rt_proc_entry_t)object;
-                count ++;
-            }
-        }
-        rt_hw_interrupt_enable(level);
-
-        /* set data */
-        file->fnode->data = root_dirent;
-
-        return RT_EOK;
+    if (file->flags & O_DIRECTORY)
+    {
+        return -ENOTDIR;
     }
 
     entry = rt_proc_entry_find(&file->fnode->path[1]);
@@ -147,78 +92,30 @@ int dfs_proc_fs_open(struct dfs_fd *file)
     return result;
 }
 
-int dfs_proc_fs_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
+int dfs_proc_fs_close(struct dfs_fd *file)
 {
-    /* stat root directory */
-    if ((path[0] == '/') && (path[1] == '\0'))
+    rt_proc_entry_t entry_id;
+
+    RT_ASSERT(file != RT_NULL);
+    RT_ASSERT(file->fnode->ref_count > 0);
+
+    if (file->fnode->type == FT_DIRECTORY)
     {
-        st->st_dev = 0;
-
-        st->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH |
-                      S_IWUSR | S_IWGRP | S_IWOTH;
-        st->st_mode &= ~S_IFREG;
-        st->st_mode |= S_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;
-
-        st->st_size  = 0;
-        st->st_mtime = 0;
-
-        return RT_EOK;
-    }
-    else
-    {
-        rt_proc_entry_t entry_id;
-
-        entry_id = rt_proc_entry_find(&path[1]);
-        if (entry_id != RT_NULL)
-        {
-            st->st_dev = 0;
-
-            st->st_mode = S_IRUSR | S_IRGRP | S_IROTH |
-                          S_IWUSR | S_IWGRP | S_IWOTH;
-
-            st->st_size  = 0;
-            st->st_mtime = 0;
-            return RT_EOK;
-        }
-    }
-    return -ENOENT;
-}
-
-int dfs_proc_fs_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
-{
-    rt_uint32_t index;
-    rt_uint32_t start;
-    rt_object_t object;
-    struct dirent *d;
-    struct proc_dirent *root_dirent;
-
-    root_dirent = (struct proc_dirent *)file->fnode->data;
-    RT_ASSERT(root_dirent != RT_NULL);
-
-    /* make integer count */
-    count = (count / sizeof(struct dirent));
-    if (count == 0)
-        return -EINVAL;
-
-    /* Per open file, in sizeof(struct dirent) units (lseek()/seekdir() to a
-     * getdents d_off); read_index was shared by every open of /proc. */
-    start = (rt_uint32_t)(file->pos / sizeof(struct dirent));
-    for (index = 0; index < count && index + start < root_dirent->device_count;
-        index ++)
-    {
-        object = (rt_object_t)root_dirent->entrys[start + index];
-
-        d = dirp + index;
-        d->d_type = DT_REG;
-        d->d_namlen = RT_NAME_MAX;
-        d->d_reclen = (rt_uint16_t)sizeof(struct dirent);
-        rt_strncpy(d->d_name, object->name, RT_NAME_MAX);
+        dfs_name_list_free(file);
+        return 0;
     }
 
-    file->pos += index * sizeof(struct dirent);
-    root_dirent->read_index = start + index;
+    if (file->fnode->ref_count > 1)
+    {
+        return 0;
+    }
 
-    return index * sizeof(struct dirent);
+    entry_id = (rt_proc_entry_t)file->fnode->data;
+    RT_ASSERT(entry_id != RT_NULL);
+    file->fnode->data = RT_NULL;
+
+    return RT_EOK;
+
 }
 
 /* Directories only (entries open with their own ops): rewinddir()/seekdir(). */
@@ -226,10 +123,17 @@ static int dfs_proc_fs_lseek(struct dfs_fd *file, off_t offset)
 {
     if (file->fnode->type != FT_DIRECTORY)
         return -ESPIPE;
-    if (offset < 0)
-        return -EINVAL;
-    file->pos = offset;
-    return (int)offset;
+    return dfs_seek_any(file, offset);
+}
+
+static void proc_copy_names(struct dfs_fd *file, struct dfs_name_list *names)
+{
+    dfs_name_list_add_objects(names, RT_Object_Class_Proc, RT_NULL);
+}
+
+int dfs_proc_fs_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
+{
+    return dfs_name_list_getdents(file, dirp, count, proc_copy_names);
 }
 
 static const struct dfs_file_ops _proc_fops =
@@ -244,6 +148,28 @@ static const struct dfs_file_ops _proc_fops =
     dfs_proc_fs_getdents,
     RT_NULL,
 };
+
+/*
+ * File system operations
+ */
+
+int dfs_proc_fs_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
+{
+    return RT_EOK;
+}
+
+int dfs_proc_fs_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
+{
+    /* stat root directory */
+    if ((path[0] == '/') && (path[1] == '\0'))
+        dfs_stat_fill(st, S_IFDIR, 0);
+    else if (rt_proc_entry_find(&path[1]) != RT_NULL)
+        dfs_stat_fill(st, S_IFREG, 0);
+    else
+        return -ENOENT;
+
+    return RT_EOK;
+}
 
 static const struct dfs_filesystem_ops _proc_fs =
 {

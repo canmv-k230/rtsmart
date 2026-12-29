@@ -28,6 +28,7 @@ STUBS = r"""
 typedef uint32_t rt_tick_t;
 typedef uint32_t rt_uint32_t;
 typedef int rt_base_t;
+typedef int rt_err_t;
 typedef int rt_spinlock_t;
 struct rt_mutex { bool held; };
 struct rt_event { unsigned events; };
@@ -39,6 +40,7 @@ typedef struct rt_thread *rt_thread_t;
 #define RT_EEMPTY 4
 #define RT_ENOSYS 6
 #define RT_EBUSY 7
+#define RT_EIO 8
 #define RT_EINVAL 10
 #define RT_WAITING_FOREVER (-1)
 #define RT_TICK_PER_SECOND 1000

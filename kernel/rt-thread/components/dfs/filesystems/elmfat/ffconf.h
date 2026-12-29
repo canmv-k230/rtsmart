@@ -223,6 +223,16 @@
 / System Configurations
 /---------------------------------------------------------------------------*/
 
+#if defined(RT_DFS_ELM_CACHE_KB) && RT_DFS_ELM_USE_LFN == 3
+#define	_FS_METACACHE	RT_DFS_ELM_CACHE_KB
+#else
+#define	_FS_METACACHE	0
+#endif
+/* Size of the cache for the FAT, the allocation bitmap, directories and small reads
+/  of files, in KiB for each volume. (0:Disable or 128 sectors of _MAX_SS bytes at
+/  least, less is raised to that) The memory is allocated as it gets used. */
+
+
 #define	_FS_TINY	0
 /* This option switches tiny buffer configuration. (0:Normal or 1:Tiny)
 /  At the tiny configuration, size of file object (FIL) is reduced _MAX_SS bytes.
@@ -273,7 +283,11 @@
 #else
 #define _FS_REENTRANT	0		/* 0:Disable or 1:Enable */
 #endif
-#define _FS_TIMEOUT	1000	        /* Timeout period in unit of time ticks */
+/* One call may keep the volume locked for seconds: an SD card can be busy for
+/  5 s on a single write, and unlinking a fragmented file takes many of them.
+/  At 1 s, concurrent writes and statfs failed with FR_TIMEOUT (EBUSY) on a
+/  healthy card. This is only a guard against a wedged driver. */
+#define _FS_TIMEOUT	(30 * RT_TICK_PER_SECOND)	/* Timeout period in unit of time ticks */
 #define	_SYNC_t		rt_mutex_t	/* O/S dependent type of sync object. e.g. HANDLE, OS_EVENT*, ID and etc.. */
 
 /* The option _FS_REENTRANT switches the re-entrancy (thread safe) of the FatFs

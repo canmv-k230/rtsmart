@@ -194,9 +194,29 @@ _Static_assert(sizeof(struct partition_entry) == DPT_ITEM_SIZE,
 _Static_assert(4 > CONFIG_RT_AUTO_RESIZE_PARTITION_NR,
                "MBR max partition is 4");
 
+/* For the next boot, in case this one does not get to formatting /data. */
+static int set_data_format_marker(void) {
+#if !defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
+  int fd = open(DATA_FORMAT_MARKER_PATH, O_CREAT | O_WRONLY);
+
+  if (0 > fd) {
+    rt_kprintf("create %s failed\n", DATA_FORMAT_MARKER_PATH);
+    return -1;
+  }
+  if (0 != close(fd)) {
+    rt_kprintf("close %s failed\n", DATA_FORMAT_MARKER_PATH);
+    unlink(DATA_FORMAT_MARKER_PATH);
+    return -1;
+  }
+#endif
+  return 0;
+}
+
+/* 0: created, new_part is filled in, 1: it exists, -1: failed */
 static int mmc_mbr_part_create_new(rt_device_t dev_sd,
                                    const struct rt_device_blk_geometry *geometry,
-                                   uint32_t sector_size) {
+                                   uint32_t sector_size,
+                                   struct rt_device_blk_partition *new_part) {
   uint8_t *buffer = NULL;
   uint64_t sector_count = 0;
   uint64_t total_sector_count = 0;
@@ -251,7 +271,7 @@ static int mmc_mbr_part_create_new(rt_device_t dev_sd,
     part_entry.start_cylsec = 0xFFFF;
     part_entry.end_head = 0xFE;
     part_entry.end_cylsec = 0xFFFF;
-    part_entry.type = 0x0C; // FAT32 (LBA)
+    part_entry.type = 0x07; // exFAT, what /data is formatted as
     start_lba = get_aligned_start_lba((uint64_t)prev_part.offset + prev_part.size,
                                       sector_size);
     if ((start_lba >= sector_count) || (UINT32_MAX < start_lba)) {
@@ -271,8 +291,19 @@ static int mmc_mbr_part_create_new(rt_device_t dev_sd,
                   CONFIG_RT_AUTO_RESIZE_PARTITION_NR * DPT_ITEM_SIZE,
               &part_entry, sizeof(part_entry));
 
+    /* First, or a power failure leaves a partition that is never formatted. */
+    if (0 != set_data_format_marker()) {
+      goto _exit;
+    }
+
     if (0x01 == rt_device_write(dev_sd, 0, buffer, 1)) {
-      rt_kprintf("Create new MBR partiton 0x%x - 0x%x\n",
+      rt_device_control(dev_sd, RT_DEVICE_CTRL_BLK_SYNC, RT_NULL);
+      new_part->index = CONFIG_RT_AUTO_RESIZE_PARTITION_NR;
+      new_part->type = part_entry.type;
+      new_part->sector_begin = part_entry.lba_sector;
+      new_part->sector_count = part_entry.lba_len;
+
+      rt_kprintf("Create new MBR partiton 0x%llx - 0x%llx\n",
                  (unsigned long long)((uint64_t)part_entry.lba_sector *
                                       sector_size),
                  (unsigned long long)(((uint64_t)part_entry.lba_sector +
@@ -283,6 +314,9 @@ static int mmc_mbr_part_create_new(rt_device_t dev_sd,
 
       return 0;
     } else {
+#if !defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
+      unlink(DATA_FORMAT_MARKER_PATH);
+#endif
       rt_kprintf("!!!FATAL ERROR, Update MBR FAILED.\n");
     }
   } else {
@@ -442,19 +476,25 @@ static int mmc_gpt_part_create_new(rt_device_t dev_sd,
   _gpt_header.header_crc32 = 0;
   _gpt_header.header_crc32 = gpt_crc32(&_gpt_header, sizeof(gpt_header));
 
+  /* As for MBR. */
+  if (0 != set_data_format_marker()) {
+    goto _exit;
+  }
+
   if (_gpt_entry_sector_count != rt_device_write(dev_sd, _gpt_header.partition_entry_lba,
                                                  _gpt_entry, _gpt_entry_sector_count)) {
     rt_kprintf("%s write sector failed 1.\n", __func__);
-    goto _exit;
+    goto _unmark;
   }
 
   rt_memcpy(buffer, &_gpt_header, sizeof(_gpt_header));
   if (0x01 != rt_device_write(dev_sd, 1, buffer, 1)) {
     rt_kprintf("%s write sector failed 2.\n", __func__);
-    goto _exit;
+    goto _unmark;
   }
+  rt_device_control(dev_sd, RT_DEVICE_CTRL_BLK_SYNC, RT_NULL);
 
-  rt_kprintf("Create new GPT partiton 0x%x - 0x%x\n",
+  rt_kprintf("Create new GPT partiton 0x%llx - 0x%llx\n",
              (unsigned long long)((uint64_t)new_entry->starting_lba *
                                   sector_size),
              (unsigned long long)((uint64_t)new_entry->ending_lba *
@@ -465,6 +505,10 @@ static int mmc_gpt_part_create_new(rt_device_t dev_sd,
 
   return 0;
 
+_unmark:
+#if !defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
+  unlink(DATA_FORMAT_MARKER_PATH);
+#endif
 _exit:
   if (buffer) {
     rt_free_align(buffer);
@@ -509,14 +553,28 @@ static inline __attribute__((always_inline)) void disable_auto_resize(void) {
   }
 }
 
+/* /data is mounted: a partition that was waiting for it is formatted. */
+static void finish_data_format(bool disable) {
+  int fd = open(DATA_FORMAT_MARKER_PATH, O_RDONLY);
+
+  if (0 > fd) {
+    return;
+  }
+  close(fd);
+
+  if (disable) {
+    disable_auto_resize();
+  }
+  if (0 != unlink(DATA_FORMAT_MARKER_PATH)) {
+    rt_kprintf("remove %s failed\n", DATA_FORMAT_MARKER_PATH);
+  }
+}
+
 static int execute_auto_resize(char *value) {
   int ret = -1;
-  int fd = -1;
   char enable = 0;
   uint32_t sector_size = SECTOR_SIZE;
-#if !defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
-  bool data_marker_created = false;
-#endif
+  struct rt_device_blk_partition new_part;
 
   char dev_name[16];
   rt_device_t dev_sd = NULL;
@@ -533,11 +591,8 @@ static int execute_auto_resize(char *value) {
   }
 
   if ('y' != enable) {
-    if(0 <= (fd = open("/bin/auto_mkfs_data", O_RDONLY))) {
-      close(fd);
-      unlink("/bin/auto_mkfs_data");
-
-      fd = -1;
+    if (g_fs_mount_data_succ) {
+      finish_data_format(false);
     }
 
     return 0;
@@ -559,6 +614,7 @@ static int execute_auto_resize(char *value) {
 
   if (RT_EOK != (ret = rt_device_open(dev_sd, RT_DEVICE_OFLAG_RDWR))) {
     rt_kprintf("%s open /dev/sd failed.\n", __func__);
+    dev_sd = NULL;
     goto _exit;
   }
 
@@ -576,11 +632,13 @@ static int execute_auto_resize(char *value) {
     goto _exit;
   }
 
+  rt_memset(&new_part, 0, sizeof(new_part));
+
 #if defined (ENABLE_GPT_PART_RESIZE) && ENABLE_GPT_PART_RESIZE
   ret = block_device_uses_gpt(dev_sd, sector_size);
   if (0 == ret) {
     /* MBR */
-    ret = mmc_mbr_part_create_new(dev_sd, &geometry, sector_size);
+    ret = mmc_mbr_part_create_new(dev_sd, &geometry, sector_size, &new_part);
   } else if (1 == ret) {
     /* GPT */
     ret = mmc_gpt_part_create_new(dev_sd, &geometry, sector_size);
@@ -588,39 +646,26 @@ static int execute_auto_resize(char *value) {
     rt_kprintf("%s read partition table failed.\n", __func__);
   }
 #else
-    ret = mmc_mbr_part_create_new(dev_sd, &geometry, sector_size);
+    ret = mmc_mbr_part_create_new(dev_sd, &geometry, sector_size, &new_part);
 #endif
 
   if (0x00 == ret) {
-    rt_device_close(dev_sd);
-    dev_sd = NULL;
-
-    /* Persist the pending format across the reboot needed to rescan MBR. */
-    if (0 > (fd = open("/bin/auto_mkfs_data", O_CREAT | O_WRONLY))) {
-      rt_kprintf("%s, create /bin/auto_mkfs_data failed\n", __func__);
-    } else {
-      close(fd);
-#if !defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
-      data_marker_created = true;
-#endif
+    if ((0 == new_part.sector_count) ||
+        (RT_EOK != rt_device_control(dev_sd, RT_DEVICE_CTRL_BLK_PART_ATTACH,
+                                     &new_part))) {
+      /* The next boot finds, formats and mounts the partition. */
+      rt_device_close(dev_sd);
+      dev_sd = NULL;
+      rt_kprintf("reboot...\n");
+      rt_hw_cpu_reset();
     }
-
-#if !defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
-    if (!data_marker_created) {
-      rt_kprintf("%s, partition created but format marker was not saved\n",
-                 __func__);
-      ret = -1;
-      goto _exit;
-    }
-
-    disable_auto_resize();
-#endif
-
-    /* reboot */
-    rt_kprintf("reboot...\n");
-    rt_hw_cpu_reset();
+    mnt_mount_data(true);
   } else if(0 > ret) {
     rt_kprintf("Create new partition failed.\n");
+  }
+
+  if ((0 <= ret) && g_fs_mount_data_succ) {
+    finish_data_format(true);
   }
 
 _exit:
@@ -746,4 +791,12 @@ void excute_sdcard_config(void) {
   if (buffer) {
     rt_free(buffer);
   }
+
+#if defined(CONFIG_RT_AUTO_RESIZE_PARTITION) && defined(RT_USING_SDIO)
+  /* Remove any leftover format marker once /data is mounted, even if
+   * config.txt was missing or had no auto_resize= line. */
+  if (g_fs_mount_data_succ) {
+    finish_data_format(false);
+  }
+#endif
 }

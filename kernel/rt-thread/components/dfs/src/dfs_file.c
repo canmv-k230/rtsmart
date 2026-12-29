@@ -13,7 +13,9 @@
 
 #include <dfs.h>
 #include <dfs_file.h>
+#include <dfs_mmap.h>
 #include <dfs_private.h>
+#include <dfs_common.h>
 #ifdef RT_USING_LWP
 /* Not <lwp.h>: it declares dfs_posix.h's read()/write(), which conflict
  * with <unistd.h> below. */
@@ -75,13 +77,37 @@ struct dfs_fnode_mgr
     rt_list_t head[DFS_FNODE_HASH_NR];
     rt_list_t waiters;
     rt_list_t openers;
+    int unlinked;       /* fnodes with DFS_FNODE_F_UNLINKED */
+    rt_bool_t left;     /* one of them got a name of its own, some time */
+    struct dfs_move *moves;
+    unsigned int moves_done;
+};
+
+/* A rename in progress. What is open under the old name, or in it if it is a
+ * folder, has another name afterwards. Until then nobody else opens, closes,
+ * deletes or renames anything there, nor under the new name. */
+struct dfs_move
+{
+    struct dfs_move *next;
+    const char *from;
+    const char *to;
+    struct dfs_fnode *source;   /* what these names are of, if it is open */
+    struct dfs_fnode *target;
+};
+
+/* An fnode's former names. Whoever has the file open may still read them: they
+ * stay until the last close. */
+struct dfs_old_name
+{
+    struct dfs_old_name *next;
+    char *path;
+    char *fullpath;
 };
 
 static struct dfs_fnode_mgr dfs_fm;
 
 #if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
 #include "inotify.h"
-#define DFS_F_MTP_DIRTY 0x10000000U
 #endif
 
 void dfs_fm_lock(void)
@@ -140,21 +166,13 @@ static rt_bool_t dfs_fnode_opening_here_locked(struct dfs_fnode *fnode)
     return RT_FALSE;
 }
 
-/* Caller holds the fnode lock, and @fnode is busy, has opens in flight or a
- * close waiting. Drops the lock, sleeps until some fnode changes state, and
- * takes the lock again; the caller checks again. @fnode may be freed
- * meanwhile unless the caller holds a reference on it. A thread that would
- * wait for itself gets -EDEADLK. */
-static int dfs_fnode_wait_locked(struct dfs_fnode *fnode)
+/* Caller holds the fnode lock, which is released meanwhile. Sleeps until some
+ * fnode changes state, or a rename is done. */
+static void dfs_fm_wait_locked(void)
 {
     struct dfs_fnode_waiter w;
     rt_err_t taken;
 
-    if ((fnode->busy && fnode->busy_owner == rt_thread_self()) ||
-        ((fnode->opening || fnode->close_waiting) && dfs_fnode_opening_here_locked(fnode)))
-    {
-        return -EDEADLK;
-    }
     rt_sem_init(&w.sem, "dfs_fwt", 0, RT_IPC_FLAG_PRIO);
     rt_list_insert_before(&dfs_fm.waiters, &w.node);
     dfs_fm_unlock();
@@ -167,7 +185,57 @@ static int dfs_fnode_wait_locked(struct dfs_fnode *fnode)
     /* dfs_fnode_wake_locked() unlinked w before the release, and has left
      * the semaphore: it held the lock we just took. */
     rt_sem_detach(&w.sem);
+}
+
+/* Caller holds the fnode lock, and @fnode is busy, has opens in flight or a
+ * close waiting. Drops the lock, sleeps until some fnode changes state, and
+ * takes the lock again; the caller checks again. @fnode may be freed
+ * meanwhile unless the caller holds a reference on it. A thread that would
+ * wait for itself gets -EDEADLK. */
+static int dfs_fnode_wait_locked(struct dfs_fnode *fnode)
+{
+    if ((fnode->busy && fnode->busy_owner == rt_thread_self()) ||
+        ((fnode->opening || fnode->close_waiting) && dfs_fnode_opening_here_locked(fnode)))
+    {
+        return -EDEADLK;
+    }
+    dfs_fm_wait_locked();
     return 0;
+}
+
+static rt_bool_t dfs_in_folder(const char *path, const char *folder)
+{
+    size_t length = rt_strlen(folder);
+
+    if (length == 1 && folder[0] == '/')
+        return path[0] == '/' && path[1] != '\0';
+    return rt_strncmp(path, folder, length) == 0 && path[length] == '/';
+}
+
+/* Caller holds the fnode lock, which is released meanwhile, and has nothing busy:
+ * the rename may wait for that. Waits until the name @fullpath is the one that it
+ * keeps, and for @all of it, until nothing in that folder is being renamed either.
+ * Returns whether it had to. */
+static rt_bool_t dfs_move_wait_locked(const char *fullpath, rt_bool_t all)
+{
+    rt_bool_t waited = RT_FALSE;
+    struct dfs_move *move = dfs_fm.moves;
+
+    while (move)
+    {
+        if (dfs_in_folder(fullpath, move->from) || dfs_in_folder(fullpath, move->to) ||
+            (all && (dfs_in_folder(move->from, fullpath) || dfs_in_folder(move->to, fullpath))))
+        {
+            dfs_fm_wait_locked();
+            waited = RT_TRUE;
+            move = dfs_fm.moves;
+        }
+        else
+        {
+            move = move->next;
+        }
+    }
+    return waited;
 }
 
 static void dfs_fnode_set_busy_locked(struct dfs_fnode *fnode, rt_uint8_t state)
@@ -185,11 +253,28 @@ static void dfs_fnode_clear_busy_locked(struct dfs_fnode *fnode)
 
 static void dfs_flock_free_all_locked(struct dfs_fnode *fnode);
 
+static void dfs_old_name_free(struct dfs_old_name *old)
+{
+    if (old->path != old->fullpath)
+        rt_free(old->fullpath);
+    rt_free(old->path);
+    rt_free(old);
+}
+
 /* Caller holds the fnode lock; @fnode is out of the hash or about to be. */
 static void dfs_fnode_free_locked(struct dfs_fnode *fnode)
 {
     dfs_flock_free_all_locked(fnode);
     rt_list_remove(&fnode->list);
+    if (fnode->flags & DFS_FNODE_F_UNLINKED)
+        dfs_fm.unlinked--;
+    while (fnode->old_names)
+    {
+        struct dfs_old_name *old = fnode->old_names;
+
+        fnode->old_names = old->next;
+        dfs_old_name_free(old);
+    }
     if (fnode->path != fnode->fullpath)
     {
         rt_free(fnode->fullpath);
@@ -212,6 +297,8 @@ static unsigned int bkdr_hash(const char *str)
     return (hash % DFS_FNODE_HASH_NR);
 }
 
+/* Not one of a file system that was unmounted while the file was open: its name
+ * may be that of another file by now, on what was mounted there since. */
 static struct dfs_fnode *dfs_fnode_find(const char *path, rt_list_t **hash_head)
 {
     struct dfs_fnode *fnode = NULL;
@@ -228,7 +315,8 @@ static struct dfs_fnode *dfs_fnode_find(const char *path, rt_list_t **hash_head)
     while (hh != &dfs_fm.head[hash])
     {
         fnode = rt_container_of(hh, struct dfs_fnode, list);
-        if (rt_strcmp(path, fnode->fullpath) == 0)
+        if (rt_strcmp(path, fnode->fullpath) == 0 &&
+            (fnode->fs == NULL || !dfs_filesystem_gone(fnode->fs, fnode->fs_id)))
         {
             /* found */
             return fnode;
@@ -290,6 +378,7 @@ int dfs_file_is_open(const char *pathname)
  * @return 0 on successful, -1 on failed.
  */
 static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags);
+static int dfs_fnode_leave_locked(struct dfs_fnode *fnode, rt_bool_t stay);
 
 /* The descriptor is hidden from other threads while it opens: a close()
  * of its number from another thread used to reach it with the fnode set
@@ -313,11 +402,13 @@ int dfs_file_open(struct dfs_fd *fd, const char *path, int flags)
 
 static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
 {
-    struct dfs_filesystem *fs;
+    struct dfs_filesystem *fs = NULL;
     char *fullpath;
     int result;
     int first_open = 0;
-    int revive = 0;
+    int resize = 0;
+    size_t old_size = 0;
+    struct dfs_map *map = NULL;
     struct dfs_fnode *fnode = NULL;
     struct dfs_fnode_opener opener;
     rt_list_t *hash_head;
@@ -351,37 +442,31 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
 
     /* fnode find; wait out a first open or a close of the path, and a close
      * waiting for the opens in flight */
-    while ((fnode = dfs_fnode_find(fullpath, &hash_head)) != NULL &&
-           (fnode->busy ||
-            /* Later opens of a path run one at a time too: drivers' open
-             * callbacks (tty_open(), rt_device_open()'s ref_count) assume
-             * it. A thread with an open of the path in flight opening it
-             * again goes ahead, as under the old recursive lock; a waiting
-             * close waits for that open anyway. */
-            ((fnode->opening || fnode->close_waiting) &&
-             !dfs_fnode_opening_here_locked(fnode))))
+    while (dfs_move_wait_locked(fullpath, RT_FALSE),
+           (fnode = dfs_fnode_find(fullpath, &hash_head)) != NULL)
     {
-        result = dfs_fnode_wait_locked(fnode);
+        /* Later opens of a path run one at a time too: drivers' open
+         * callbacks (tty_open(), rt_device_open()'s ref_count) assume
+         * it. A thread with an open of the path in flight opening it
+         * again goes ahead, as under the old recursive lock; a waiting
+         * close waits for that open anyway. */
+        if (fnode->busy ||
+            ((fnode->opening || fnode->close_waiting) &&
+             !dfs_fnode_opening_here_locked(fnode)))
+            result = dfs_fnode_wait_locked(fnode);
+        else if (!(fnode->flags & DFS_FNODE_F_UNLINKED))
+            break;
+        /* Unlinked while open: the name is free, for another file. */
+        else if (flags & O_CREAT)
+            result = dfs_fnode_leave_locked(fnode, RT_TRUE);
+        else
+            result = -ENOENT;
         if (result < 0)
         {
             dfs_fm_unlock();
             rt_free(fullpath);
             return result;
         }
-    }
-    if (fnode && (fnode->flags & DFS_FNODE_F_UNLINKED))
-    {
-        if (!(flags & O_CREAT))
-        {
-            /* Unlinked while open: the name is gone. */
-            dfs_fm_unlock();
-            rt_free(fullpath);
-            return -ENOENT;
-        }
-        /* Creating the name again: the backend still has the old file under
-         * it, so take that back (O_TRUNC empties it) and cancel the delete.
-         * "unlink(); fopen(name, "w")" keeps working. */
-        revive = 1;
     }
     if (fnode)
     {
@@ -398,8 +483,8 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
     }
     else
     {
-        /* find filesystem */
-        fs = dfs_filesystem_lookup(fullpath);
+        /* find filesystem, held until the backend's open is done */
+        fs = dfs_filesystem_get(fullpath);
         if (fs == NULL)
         {
             dfs_fm_unlock();
@@ -410,6 +495,7 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
         fnode = rt_calloc(1, sizeof(struct dfs_fnode));
         if (!fnode)
         {
+            dfs_filesystem_put(fs);
             dfs_fm_unlock();
             rt_free(fullpath); /* release path */
             return -ENOMEM;
@@ -418,6 +504,7 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
 
         LOG_D("open in filesystem:%s", fs->ops->name);
         fnode->fs    = fs;             /* set file system */
+        fnode->fs_id = fs->id;
         fnode->fops  = fs->ops->fops;  /* set file ops */
 
         /* initialize the fd item */
@@ -437,10 +524,19 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
             fnode->path = fullpath;
         }
         fnode->fullpath = fullpath;
+        if (fnode->path == NULL)
+        {
+            dfs_filesystem_put(fs);
+            dfs_fm_unlock();
+            rt_free(fullpath);
+            rt_free(fnode);
+            return -ENOMEM;
+        }
 
         /* specific file system open routine */
         if (fnode->fops->open == NULL)
         {
+            dfs_filesystem_put(fs);
             dfs_fm_unlock();
             /* clear fd */
             if (fnode->path != fnode->fullpath)
@@ -468,9 +564,22 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
      * descriptor from close() for good). */
     fd->flags = (flags & ~DFS_F_INTERNAL_MASK) | DFS_F_OPENING;
 
+    /* A later open can change the size of a file that is mapped: O_TRUNC does,
+     * and NFS asks the server, where other clients write to it, too. */
+    if (!first_open && fnode->type == FT_REGULAR)
+    {
+        resize = 1;
+        map = dfs_map_begin_resize(fnode, &old_size);
+    }
+
     /* For an open device this is the driver's fops->open: devfs only sees
      * the first open of a path. */
-    if ((result = fnode->fops->open(fd)) < 0)
+    result = fnode->fops->open(fd);
+    if (fs)
+    {
+        dfs_filesystem_put(fs);
+    }
+    if (result < 0)
     {
         result = dfs_open_errno(result);
         LOG_D("%s open failed", path);
@@ -488,6 +597,14 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
                 dfs_fnode_wake_locked();
             }
         }
+        /* Without a map this takes no lock, but needs fnode. */
+        if (resize && map == NULL)
+        {
+            dfs_map_end_resize(fnode, NULL, old_size);
+        }
+        /* The reference goes in the lock section that ends the open: a close
+         * that waited for it must not count this open, or the backend's last
+         * close never comes. */
         fnode->ref_count--;
         if (fnode->ref_count == 0)
         {
@@ -495,16 +612,16 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
         }
         fd->fnode = NULL;
         dfs_fm_unlock();
+        /* The map keeps the file open, and with it fnode. If nothing is mapped
+         * any more, this closes the file. */
+        if (map != NULL)
+        {
+            dfs_map_end_resize(fnode, map, old_size);
+        }
 
         return result;
     }
 
-    if (revive)
-    {
-        dfs_fm_lock();
-        fnode->flags &= ~DFS_FNODE_F_UNLINKED;
-        dfs_fm_unlock();
-    }
     fd->flags |= DFS_F_OPEN;
     if (flags & O_DIRECTORY)
     {
@@ -539,6 +656,8 @@ static int dfs_file_do_open(struct dfs_fd *fd, const char *path, int flags)
         }
     }
     dfs_fm_unlock();
+    if (resize)
+        dfs_map_end_resize(fnode, map, old_size);
 
 #if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
     if (notify_type && notify_path)
@@ -660,10 +779,14 @@ static int dfs_file_do_close(struct dfs_fd *fd, rt_bool_t nowait)
             fd->fnode = NULL;
             fnode->ref_count = 0;
             dfs_fm_unlock();
-            if (fnode->fs && fnode->fs->ops->unlink)
+            /* Not if it was unmounted since: the card is gone, and fs may be
+             * the mount of another one by now. */
+            if (fnode->fs && dfs_filesystem_hold(fnode->fs, fnode->fs_id))
             {
-                int err = fnode->fs->ops->unlink(fnode->fs, fnode->path);
+                int err = fnode->fs->ops->unlink ?
+                          fnode->fs->ops->unlink(fnode->fs, fnode->path) : 0;
 
+                dfs_filesystem_put(fnode->fs);
                 if (err < 0)
                     LOG_E("deferred unlink of %s failed: %d", fnode->fullpath, err);
             }
@@ -752,12 +875,20 @@ int dfs_file_ioctl(struct dfs_fd *fd, int cmd, void *args)
         }
     }
 
-    if (fd->fnode->fops->ioctl != NULL)
+    if (fd->fnode->fops->ioctl == NULL)
+        return -ENOSYS;
+
+    if (fd->fnode->type == FT_REGULAR && (cmd == RT_FIOFTRUNCATE || cmd == RT_FIOPREALLOCATE))
     {
-        return fd->fnode->fops->ioctl(fd, cmd, args);
+        size_t old_size;
+        struct dfs_map *map = dfs_map_begin_resize(fd->fnode, &old_size);
+        int result = fd->fnode->fops->ioctl(fd, cmd, args);
+
+        dfs_map_end_resize(fd->fnode, map, old_size);
+        return result;
     }
 
-    return -ENOSYS;
+    return fd->fnode->fops->ioctl(fd, cmd, args);
 }
 
 /**
@@ -779,6 +910,9 @@ int dfs_file_read(struct dfs_fd *fd, void *buf, size_t len)
         return -EINVAL;
     }
 
+    if (fd->fnode->type == FT_DIRECTORY)
+        return -EISDIR;
+
     if (fd->fnode->type == FT_REGULAR && (fd->flags & O_ACCMODE) == O_WRONLY)
         return -EBADF;
 
@@ -787,12 +921,74 @@ int dfs_file_read(struct dfs_fd *fd, void *buf, size_t len)
         return -ENOSYS;
     }
 
-    if ((result = fd->fnode->fops->read(fd, buf, len)) < 0)
+    result = (fd->fnode->type == FT_REGULAR) ? dfs_map_read(fd, buf, len) : fd->fnode->fops->read(fd, buf, len);
+    if (result < 0)
     {
         fd->flags |= DFS_F_EOF;
     }
 
     return result;
+}
+
+/* A name of its own for a file unlinked while open. 8.3, for FAT without long
+ * names. If the power goes before the last close, the file stays under it: it
+ * cannot be told from one that somebody gave this name. */
+#define DFS_LEFT_PREFIX     "~DFSLEFT."
+#define DFS_LEFT_NAME       DFS_LEFT_PREFIX "%03X"
+#define DFS_LEFT_NAME_SIZE  sizeof("/" DFS_LEFT_PREFIX "FFF")
+
+/* Takes the files unlinked while open out of @bytes of a listing of @fnode.
+ * Returns how much remains, or an error in @bytes. */
+static int dfs_hide_unlinked(struct dfs_fnode *fnode, struct dirent *dirp, int bytes)
+{
+    int count = bytes / (int)sizeof(struct dirent);
+    const char *folder;
+    size_t length;
+    struct stat st;
+    int kept = 0;
+    rt_bool_t any, left, hide;
+    char *path;
+    int i;
+
+    dfs_fm_lock();
+    any = dfs_fm.unlinked != 0 || dfs_fm.left;
+    folder = fnode->fullpath;       /* stays until the last close */
+    dfs_fm_unlock();
+    if (count <= 0 || !any)
+        return bytes;
+    length = rt_strlen(folder);
+    path = rt_malloc(length + 1 + sizeof(dirp->d_name));
+    if (path == NULL)
+        return bytes;
+    rt_memcpy(path, folder, length);
+    if (length == 0 || path[length - 1] != '/')
+        path[length++] = '/';
+
+    dfs_fm_lock();
+    for (i = 0; i < count; i++)
+    {
+        rt_memcpy(path + length, dirp[i].d_name, rt_strlen(dirp[i].d_name) + 1);
+        fnode = dfs_fnode_find(path, NULL);
+        left = rt_strncmp(dirp[i].d_name, DFS_LEFT_PREFIX, sizeof(DFS_LEFT_PREFIX) - 1) == 0;
+        /* Busy: about to get that name. */
+        hide = fnode && ((fnode->flags & DFS_FNODE_F_UNLINKED) || (left && fnode->busy));
+        if (left && fnode == NULL)
+        {
+            /* Closed for good since the backend listed it, or not one of these. */
+            dfs_fm_unlock();
+            hide = dfs_file_stat(path, &st) == -ENOENT;
+            dfs_fm_lock();
+        }
+        if (hide)
+            continue;
+        if (kept != i)
+            dirp[kept] = dirp[i];
+        kept++;
+    }
+    dfs_fm_unlock();
+    rt_free(path);
+
+    return kept * sizeof(struct dirent);
 }
 
 /**
@@ -822,14 +1018,268 @@ int dfs_file_getdents(struct dfs_fd *fd, struct dirent *dirp, size_t nbytes)
         return -EINVAL;
     }
 
-    rt_memset(dirp, 0, nbytes);
-
     if (fd->fnode->fops->getdents != NULL)
     {
-        return fd->fnode->fops->getdents(fd, dirp, nbytes);
+        int result;
+        int kept;
+
+        /* Nothing kept is not the end if there was something. */
+        do
+        {
+            rt_memset(dirp, 0, nbytes);
+            result = fd->fnode->fops->getdents(fd, dirp, nbytes);
+            kept = dfs_hide_unlinked(fd->fnode, dirp, result);
+        }
+        while (result > 0 && kept == 0);
+        return kept;
     }
 
     return -ENOSYS;
+}
+
+/* An entry that keeps opens of a path away while a backend deletes or renames
+ * it: one in between would use a file that is going. They wait as for a close.
+ * NULL without memory. */
+static struct dfs_fnode *dfs_hold_create(const char *fullpath)
+{
+    struct dfs_fnode *fnode = rt_calloc(1, sizeof(struct dfs_fnode));
+
+    if (fnode && (fnode->fullpath = rt_strdup(fullpath)) == NULL)
+    {
+        rt_free(fnode);
+        fnode = NULL;
+    }
+    if (fnode)
+    {
+        fnode->path = fnode->fullpath;
+        rt_list_init(&fnode->list);
+    }
+    return fnode;
+}
+
+/* Caller holds the fnode lock and has seen that the path has no entry. */
+static void dfs_hold_begin_locked(struct dfs_fnode *fnode, rt_uint8_t state)
+{
+    rt_list_insert_after(&dfs_fm.head[bkdr_hash(fnode->fullpath)], &fnode->list);
+    dfs_fnode_set_busy_locked(fnode, state);
+}
+
+/* Also for one that was not begun, or NULL. */
+static void dfs_hold_end(struct dfs_fnode *fnode)
+{
+    if (fnode)
+    {
+        dfs_fm_lock();
+        dfs_fnode_clear_busy_locked(fnode);
+        dfs_fnode_free_locked(fnode);
+        dfs_fm_unlock();
+    }
+}
+
+/* What the backend of @fs calls @fullpath. */
+static const char *dfs_backend_path(struct dfs_filesystem *fs, const char *fullpath)
+{
+    const char *path = fullpath;
+
+    if (!(fs->ops->flags & DFS_FS_FLAG_FULLPATH))
+    {
+        path = dfs_subdir(fs->path, fullpath);
+        if (path == NULL)
+            path = "/";
+    }
+    return path;
+}
+
+/* The backend's unlink. The caller holds @fs and has @fullpath to itself. */
+static int dfs_backend_unlink(struct dfs_filesystem *fs, const char *fullpath)
+{
+    if (fs->ops->unlink == NULL)
+        return -ENOSYS;
+    return fs->ops->unlink(fs, dfs_backend_path(fs, fullpath));
+}
+
+/* Caller holds the fnode lock. Keeps a free such name, in the folder that is the
+ * first @length characters of @folder. NULL if there is none from @number on,
+ * which is where to go on for another. */
+static struct dfs_fnode *dfs_left_name_begin_locked(const char *folder, size_t length,
+                                                    unsigned int *number)
+{
+    char *name = rt_malloc(length + DFS_LEFT_NAME_SIZE);
+    struct dfs_fnode *hold = NULL;
+
+    if (name == NULL)
+        return NULL;
+    rt_memcpy(name, folder, length);
+    if (length == 0 || name[length - 1] != '/')
+        name[length++] = '/';
+    while (*number <= 0xfff && hold == NULL)
+    {
+        rt_snprintf(name + length, DFS_LEFT_NAME_SIZE - 1, DFS_LEFT_NAME, (*number)++);
+        if (dfs_fnode_find(name, NULL) == NULL && (hold = dfs_hold_create(name)) == NULL)
+            break;
+    }
+    rt_free(name);
+    if (hold)
+        dfs_hold_begin_locked(hold, DFS_FNODE_CLOSING);
+    return hold;
+}
+
+/* Caller holds the fnode lock, which is released meanwhile, and has @fnode busy.
+ * Its name is needed: the backend gets the file out of the way, to the root of the
+ * file system, where no folder has to wait for it, or if that fails and it may
+ * @stay there, in its own folder. @next, if there is one, has the name from then
+ * on. */
+static int dfs_fnode_set_aside_locked(struct dfs_fnode *fnode, rt_bool_t stay,
+                                      struct dfs_fnode *next)
+{
+    struct dfs_filesystem *fs = fnode->fs;
+    struct dfs_old_name *old;
+    unsigned int number = 0;
+    int result = -ENOMEM;
+    rt_bool_t held;
+    int try = 0;
+
+    old = rt_malloc(sizeof(*old));
+    if (old == NULL)
+        return -ENOMEM;
+
+    /* If it was unmounted since, only the name is left of the file. */
+    held = fs && dfs_filesystem_hold(fs, fnode->fs_id);
+    dfs_fm.left = RT_TRUE;
+    while (try < (stay ? 2 : 1) && result < 0)
+    {
+        const char *folder = !held ? "/" : (try == 0) ? fs->path : fnode->fullpath;
+        size_t length = (folder == fnode->fullpath) ?
+                        (size_t)(strrchr(folder, '/') - folder) : rt_strlen(folder);
+        struct stat st;
+        struct dfs_fnode *hold = dfs_left_name_begin_locked(folder, length, &number);
+        char *path = NULL;
+
+        if (hold == NULL)
+            break;
+        if (!held)
+        {
+            path = hold->fullpath;
+            result = 0;
+        }
+        else
+        {
+            path = (fs->ops->flags & DFS_FS_FLAG_FULLPATH) ? hold->fullpath :
+                   rt_strdup(dfs_backend_path(fs, hold->fullpath));
+            dfs_fm_unlock();
+            if (path == NULL)
+            {
+                result = -ENOMEM;
+            }
+            else if (fs->ops->stat && fs->ops->stat(fs, path, &st) == 0)
+            {
+                /* From before the power went, another board's on the same nfs
+                 * server, or a file that somebody gave this name. */
+                result = -EEXIST;
+            }
+            else
+            {
+                if (fs->ops->rename_open)
+                    result = fs->ops->rename_open(fs, fnode, path);
+                else
+                    result = fs->ops->rename ? fs->ops->rename(fs, fnode->path, path) : -EBUSY;
+            }
+            dfs_fm_lock();
+        }
+        if (result >= 0)
+        {
+            old->path = fnode->path;
+            old->fullpath = fnode->fullpath;
+            old->next = fnode->old_names;
+            fnode->old_names = old;
+            old = NULL;
+            fnode->path = path;
+            fnode->fullpath = hold->fullpath;
+            rt_list_remove(&fnode->list);
+            rt_list_insert_after(&dfs_fm.head[bkdr_hash(fnode->fullpath)], &fnode->list);
+            hold->path = hold->fullpath = NULL;     /* fnode has them */
+            if (next)
+                dfs_hold_begin_locked(next, fnode->busy);
+        }
+        else if (path != hold->fullpath)
+        {
+            rt_free(path);
+        }
+        dfs_fnode_free_locked(hold);
+        if (result != -EEXIST)
+        {
+            try++;
+            number = 0;
+        }
+    }
+    if (held)
+        dfs_filesystem_put(fs);
+    rt_free(old);
+
+    return result;
+}
+
+/* Caller holds the fnode lock, which is released meanwhile. @fnode is unlinked,
+ * and not busy. Gets it out of the way of another file with its name. */
+static int dfs_fnode_leave_locked(struct dfs_fnode *fnode, rt_bool_t stay)
+{
+    int result;
+
+    if (fnode->opening)
+        return -EBUSY;      /* by this thread, which cannot wait for it */
+    dfs_fnode_set_busy_locked(fnode, DFS_FNODE_CLOSING);
+    result = dfs_fnode_set_aside_locked(fnode, stay, NULL);
+    dfs_fnode_clear_busy_locked(fnode);
+
+    return result;
+}
+
+/* @folder is to be deleted: the files in it that were unlinked while open would
+ * keep it from that. */
+static void dfs_leave_folder(const char *folder)
+{
+    int result = 0;
+    int i = 0;
+
+    if (folder[0] == '/' && folder[1] == '\0')
+        return;
+
+    dfs_fm_lock();
+    if (dfs_fm.unlinked == 0)
+        i = DFS_FNODE_HASH_NR;
+    while (i < DFS_FNODE_HASH_NR && result == 0)
+    {
+        struct dfs_fnode *fnode = NULL;
+        rt_list_t *n;
+
+        rt_list_for_each(n, &dfs_fm.head[i])
+        {
+            fnode = rt_list_entry(n, struct dfs_fnode, list);
+            if ((fnode->flags & DFS_FNODE_F_UNLINKED) && dfs_in_folder(fnode->fullpath, folder))
+                break;
+            fnode = NULL;
+        }
+        if (fnode == NULL)
+        {
+            i++;
+            continue;
+        }
+        /* The lock is released meanwhile: look from the start again. If it
+         * fails, or is still in the folder (a mount point, or above one), then
+         * deleting that fails too. */
+        if (fnode->busy || fnode->opening || fnode->close_waiting)
+        {
+            result = dfs_fnode_wait_locked(fnode);
+        }
+        else
+        {
+            result = dfs_fnode_leave_locked(fnode, RT_FALSE);
+            if (result == 0 && dfs_in_folder(fnode->fullpath, folder))
+                result = -EBUSY;
+        }
+        i = 0;
+    }
+    dfs_fm_unlock();
 }
 
 /**
@@ -839,30 +1289,16 @@ int dfs_file_getdents(struct dfs_fd *fd, struct dirent *dirp, size_t nbytes)
  *
  * @return 0 on successful, -1 on failed.
  */
-/* Whether @fullpath names a file unlinked while still open. */
-static int dfs_path_unlinked(const char *fullpath)
-{
-    struct dfs_fnode *fnode;
-    int gone;
-
-    dfs_fm_lock();
-    fnode = dfs_fnode_find(fullpath, NULL);
-    gone = fnode && (fnode->flags & DFS_FNODE_F_UNLINKED);
-    dfs_fm_unlock();
-    return gone;
-}
-
-/* @defer: an open regular file is unlinked at its last close instead of
- * failing with EBUSY (POSIX unlink(); musl's tmpfile() unlinks the file it
- * keeps open). rename() replacing a file passes 0: it must not leave the
- * target to vanish later if the rename then fails. */
-static int dfs_file_do_unlink(const char *path, int defer)
+/* An open regular file is unlinked at its last close instead of failing with
+ * EBUSY (POSIX unlink(); musl's tmpfile() unlinks the file it keeps open). */
+int dfs_file_unlink(const char *path)
 {
     int result;
     int writable;
     char *fullpath;
     struct dfs_filesystem *fs;
     struct dfs_fnode *fnode;
+    struct dfs_fnode *hold = NULL;
 
     /* Make sure we have an absolute path */
     fullpath = dfs_normalize_path(NULL, path);
@@ -871,8 +1307,7 @@ static int dfs_file_do_unlink(const char *path, int defer)
         return -EINVAL;
     }
 
-    /* Whether the backend could delete it later: FAT refuses read-only files,
-     * so refuse them now rather than "succeed" and fail at the last close. */
+    /* Whether the backend could delete it later, see DFS_FS_FLAG_KEEP_RDONLY. */
     {
         struct stat st;
 
@@ -880,9 +1315,18 @@ static int dfs_file_do_unlink(const char *path, int defer)
                    (st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) != 0;
     }
 
+    dfs_leave_folder(fullpath);
+
+    /* Without memory for it, the backend has to refuse what is opened
+     * meanwhile. */
+    hold = dfs_hold_create(fullpath);
+
     /* Check whether file is already open */
     dfs_fm_lock();
-    while ((fnode = dfs_fnode_find(fullpath, NULL)) != NULL && fnode->busy)
+    /* A folder that a rename puts a file into: it can be empty for a moment,
+     * while the file there before is out of the way. */
+    while (dfs_move_wait_locked(fullpath, RT_TRUE),
+           (fnode = dfs_fnode_find(fullpath, NULL)) != NULL && fnode->busy)
     {
         if (dfs_fnode_wait_locked(fnode) < 0)
             break;
@@ -892,49 +1336,46 @@ static int dfs_file_do_unlink(const char *path, int defer)
         /* Deferred only for a file a filesystem deletes: not a device or a
          * procfs entry (their names must not vanish until a close that may
          * never come, e.g. the console), nor on one without unlink (romfs). */
-        int deferrable = fnode->type != FT_DIRECTORY && fnode->fs && fnode->fs->ops &&
+        int held = fnode->fs && dfs_filesystem_hold(fnode->fs, fnode->fs_id);
+        int deferrable = held && fnode->type != FT_DIRECTORY &&
                          fnode->fs->ops->unlink &&
                          rt_strcmp(fnode->fs->ops->name, "devfs") != 0 &&
                          rt_strcmp(fnode->fs->ops->name, "procfs") != 0;
 
+        if (held)
+            dfs_filesystem_put(fnode->fs);
+
         if (fnode->flags & DFS_FNODE_F_UNLINKED)
             result = -ENOENT;
-        else if (!defer || !deferrable || fnode->busy)
+        else if (!deferrable || fnode->busy)
             result = -EBUSY;
-        else if (!writable)
+        else if (!writable && (fnode->fs->ops->flags & DFS_FS_FLAG_KEEP_RDONLY))
             result = -EACCES;
         else
         {
             fnode->flags |= DFS_FNODE_F_UNLINKED;
+            dfs_fm.unlinked++;
             result = 0;
         }
         dfs_fm_unlock();
         goto __exit;
     }
+    if (hold)
+        dfs_hold_begin_locked(hold, DFS_FNODE_CLOSING);
     dfs_fm_unlock();
 
     /* get filesystem */
-    if ((fs = dfs_filesystem_lookup(fullpath)) == NULL)
+    fs = dfs_filesystem_get(fullpath);
+    if (fs)
     {
+        result = dfs_backend_unlink(fs, fullpath);
+        dfs_filesystem_put(fs);
+    }
+    else
         result = -ENOENT;
-        goto __exit;
-    }
-
-    if (fs->ops->unlink != NULL)
-    {
-        if (!(fs->ops->flags & DFS_FS_FLAG_FULLPATH))
-        {
-            if (dfs_subdir(fs->path, fullpath) == NULL)
-                result = fs->ops->unlink(fs, "/");
-            else
-                result = fs->ops->unlink(fs, dfs_subdir(fs->path, fullpath));
-        }
-        else
-            result = fs->ops->unlink(fs, fullpath);
-    }
-    else result = -ENOSYS;
 
 __exit:
+    dfs_hold_end(hold);
 #if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
     if (result == 0)
         inotify_handler_filechange(NTY_FILE_RM, fullpath);
@@ -942,11 +1383,6 @@ __exit:
 
     rt_free(fullpath);
     return result;
-}
-
-int dfs_file_unlink(const char *path)
-{
-    return dfs_file_do_unlink(path, 1);
 }
 
 /**
@@ -967,6 +1403,9 @@ int dfs_file_write(struct dfs_fd *fd, const void *buf, size_t len)
         return -EINVAL;
     }
 
+    if (fd->fnode->type == FT_DIRECTORY)
+        return -EISDIR;
+
     if (fd->fnode->type == FT_REGULAR && (fd->flags & O_ACCMODE) == O_RDONLY)
         return -EBADF;
 
@@ -975,7 +1414,7 @@ int dfs_file_write(struct dfs_fd *fd, const void *buf, size_t len)
         return -ENOSYS;
     }
 
-    result = fd->fnode->fops->write(fd, buf, len);
+    result = (fd->fnode->type == FT_REGULAR) ? dfs_map_write(fd, buf, len) : fd->fnode->fops->write(fd, buf, len);
 
 #if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
     if ((result > 0) && (fd->fnode->type == FT_REGULAR))
@@ -995,6 +1434,7 @@ int dfs_file_write(struct dfs_fd *fd, const void *buf, size_t len)
 int dfs_file_flush(struct dfs_fd *fd)
 {
     int result;
+    int error;
 
     if (fd == NULL)
         return -EINVAL;
@@ -1002,7 +1442,11 @@ int dfs_file_flush(struct dfs_fd *fd)
     if (fd->fnode->fops->flush == NULL)
         return -ENOSYS;
 
+    /* Mapped pages that cannot be written do not keep the rest from the medium. */
+    error = (fd->fnode->type == FT_REGULAR) ? dfs_map_flush(fd->fnode) : 0;
     result = fd->fnode->fops->flush(fd);
+    if (result == 0)
+        result = error;
 
 #if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
     if ((result == 0) && (fd->flags & DFS_F_MTP_DIRTY))
@@ -1013,6 +1457,60 @@ int dfs_file_flush(struct dfs_fd *fd)
 #endif // CHERRY_USB_DEVICE_ENABLE_CLASS_MTP
 
     return result;
+}
+
+struct dfs_sync_path
+{
+    struct dfs_sync_path *next;
+    char path[];
+};
+
+void dfs_file_sync_all(void)
+{
+    struct dfs_sync_path *list = NULL, *item;
+    struct dfs_fnode *fnode;
+    rt_list_t *node;
+    struct dfs_fd fd;
+    size_t size;
+    int i;
+
+    /* Flushing sleeps, so note the files first. */
+    dfs_fm_lock();
+    for (i = 0; i < DFS_FNODE_HASH_NR; i++)
+    {
+        for (node = dfs_fm.head[i].next; node != &dfs_fm.head[i]; node = node->next)
+        {
+            fnode = rt_list_entry(node, struct dfs_fnode, list);
+            /* no fops: it only holds a name for an unlink or a rename */
+            if (fnode->type != FT_REGULAR || fnode->fops == NULL || fnode->fops->flush == NULL ||
+                (fnode->fops->flush == dfs_flush_none && fnode->map == NULL) ||
+                dfs_filesystem_gone(fnode->fs, fnode->fs_id))
+                continue;
+            size = rt_strlen(fnode->fullpath) + 1;
+            item = rt_malloc(sizeof(*item) + size);
+            if (item == NULL)
+                continue;
+            rt_memcpy(item->path, fnode->fullpath, size);
+            item->next = list;
+            list = item;
+        }
+    }
+    dfs_fm_unlock();
+
+    /* Another open of each keeps it, or fails if it is gone by now. */
+    while ((item = list) != NULL)
+    {
+        list = item->next;
+        rt_memset(&fd, 0, sizeof(fd));
+        fd.magic = DFS_FD_MAGIC;
+        fd.ref_count = 1;
+        if (dfs_file_open(&fd, item->path, O_RDONLY) == 0)
+        {
+            dfs_file_flush(&fd);
+            dfs_file_close(&fd);
+        }
+        rt_free(item);
+    }
 }
 
 /**
@@ -1058,6 +1556,11 @@ int dfs_file_stat(const char *path, struct stat *buf)
     int result;
     char *fullpath;
     struct dfs_filesystem *fs;
+    struct dfs_filesystem *open_fs;     /* where the file is open, if it is */
+    rt_uint32_t open_id = 0;
+    off_t open_size = 0;
+    unsigned int moves_done;
+    int again = 100;
 
     /* Filesystems fill only some fields: the rest went to user space as
      * kernel stack contents. */
@@ -1070,14 +1573,33 @@ int dfs_file_stat(const char *path, struct stat *buf)
         return -ENOMEM;
     }
 
+__again:
+    open_fs = NULL;
     {
         struct dfs_fnode *fnode;
         int gone;
 
-        /* Unlinked while open: the name is gone already. */
         dfs_fm_lock();
-        fnode = dfs_fnode_find(fullpath, NULL);
+        /* A rename replaces the file: there is one all the time, though the
+         * backend may have none for a moment. */
+        while ((fnode = dfs_fnode_find(fullpath, NULL)) != NULL &&
+               fnode->busy == DFS_FNODE_REPLACING)
+        {
+            if (dfs_fnode_wait_locked(fnode) < 0)
+                break;
+        }
+        moves_done = dfs_fm.moves_done;
+        /* Unlinked while open: the name is gone already. */
         gone = fnode && (fnode->flags & DFS_FNODE_F_UNLINKED);
+        /* Not while the first open runs (no size yet), and not the entry
+         * that only keeps opens away from an unlink (no reference). */
+        if (fnode && fnode->ref_count > 0 && fnode->busy != DFS_FNODE_OPENING &&
+            fnode->type == FT_REGULAR)
+        {
+            open_fs = fnode->fs;
+            open_id = fnode->fs_id;
+            open_size = fnode->size;
+        }
         dfs_fm_unlock();
         if (gone)
         {
@@ -1086,7 +1608,7 @@ int dfs_file_stat(const char *path, struct stat *buf)
         }
     }
 
-    if ((fs = dfs_filesystem_lookup(fullpath)) == NULL)
+    if ((fs = dfs_filesystem_get(fullpath)) == NULL)
     {
         LOG_E("can't find mounted filesystem on this path:%s", fullpath);
         rt_free(fullpath);
@@ -1107,6 +1629,7 @@ int dfs_file_stat(const char *path, struct stat *buf)
         buf->st_size    = 0;
         buf->st_mtime   = 0;
 
+        dfs_filesystem_put(fs);
         /* release full path */
         rt_free(fullpath);
 
@@ -1116,6 +1639,7 @@ int dfs_file_stat(const char *path, struct stat *buf)
     {
         if (fs->ops->stat == NULL)
         {
+            dfs_filesystem_put(fs);
             rt_free(fullpath);
             LOG_E("the filesystem didn't implement this function");
 
@@ -1127,11 +1651,335 @@ int dfs_file_stat(const char *path, struct stat *buf)
             result = fs->ops->stat(fs, fullpath, buf);
         else
             result = fs->ops->stat(fs, dfs_subdir(fs->path, fullpath), buf);
+
+        /* Another one can have been mounted there since. */
+        if (result == 0 && open_fs == fs && open_id == fs->id &&
+            (fs->ops->flags & DFS_FS_FLAG_OPEN_SIZE))
+            buf->st_size = open_size;
     }
 
+    dfs_filesystem_put(fs);
+
+    if (result == -ENOENT)
+    {
+        struct dfs_fnode *fnode;
+        rt_bool_t moved;
+
+        /* Was that while a rename, begun since, replaced it? */
+        dfs_fm_lock();
+        fnode = dfs_fnode_find(fullpath, NULL);
+        moved = dfs_fm.moves_done != moves_done ||
+                (fnode && fnode->busy == DFS_FNODE_REPLACING &&
+                 fnode->busy_owner != rt_thread_self());
+        dfs_fm_unlock();
+        if (moved && again-- > 0)
+            goto __again;
+    }
     rt_free(fullpath);
 
     return result;
+}
+
+/* Caller holds the fnode lock. Whether another thread opens, closes or removes a
+ * folder that @fullpath is in. */
+static rt_bool_t dfs_folder_busy_locked(const char *fullpath)
+{
+    int i;
+
+    for (i = 0; i < DFS_FNODE_HASH_NR; i++)
+    {
+        rt_list_t *n;
+
+        rt_list_for_each(n, &dfs_fm.head[i])
+        {
+            struct dfs_fnode *fnode = rt_list_entry(n, struct dfs_fnode, list);
+
+            if (fnode->busy && fnode->busy_owner != rt_thread_self() &&
+                dfs_in_folder(fullpath, fnode->fullpath))
+                return RT_TRUE;
+        }
+    }
+    return RT_FALSE;
+}
+
+/* Holds both names of a rename, together, so that two renames never wait for
+ * each other. An open file holds its name itself: it is in @move then, and what is
+ * in @hold for it is not used. A name unlinked while open is gone (ENOENT), and
+ * free for another file. If that works, @move has begun too. */
+static int dfs_hold_names_begin(struct dfs_fnode *hold[2], struct dfs_move *move)
+{
+    struct dfs_fnode *open[2] = { NULL, NULL };
+    int i = 0;
+    int result = 0;
+
+    dfs_fm_lock();
+    while (i < 2)
+    {
+        struct dfs_fnode *fnode;
+
+        if (dfs_move_wait_locked(hold[i]->fullpath, RT_TRUE))
+        {
+            i = 0;
+            continue;
+        }
+        if (dfs_folder_busy_locked(hold[i]->fullpath))
+        {
+            dfs_fm_wait_locked();
+            i = 0;
+            continue;
+        }
+        fnode = dfs_fnode_find(hold[i]->fullpath, NULL);
+        open[i] = fnode;
+        if (fnode == NULL)
+        {
+            i++;
+        }
+        else if (fnode->busy || fnode->opening || fnode->close_waiting)
+        {
+            /* The other name can have changed meanwhile. */
+            i = 0;
+            if (dfs_fnode_wait_locked(fnode) < 0)
+            {
+                result = -EBUSY;
+                break;
+            }
+        }
+        else if (fnode->flags & DFS_FNODE_F_UNLINKED)
+        {
+            result = (i == 0) ? -ENOENT : dfs_fnode_leave_locked(fnode, RT_TRUE);
+            if (result < 0)
+                break;
+            i = 0;
+        }
+        else
+        {
+            i++;
+        }
+    }
+    if (result == 0)
+    {
+        for (i = 0; i < 2; i++)
+        {
+            /* The target, not the source: stat() waits for that. */
+            rt_uint8_t state = i ? DFS_FNODE_REPLACING : DFS_FNODE_CLOSING;
+
+            if (open[i])
+                dfs_fnode_set_busy_locked(open[i], state);
+            else
+                dfs_hold_begin_locked(hold[i], state);
+        }
+        move->source = open[0];
+        move->target = open[1];
+        move->next = dfs_fm.moves;
+        dfs_fm.moves = move;
+    }
+    dfs_fm_unlock();
+    return result;
+}
+
+/* Caller holds the fnode lock. @fnode is what @move is about, or in that folder.
+ * Keeps it, with the names that it has afterwards. */
+static int dfs_move_keep_locked(struct dfs_move *move, struct dfs_fnode *fnode,
+                                struct dfs_filesystem *fs)
+{
+    const char *rest = fnode->fullpath + rt_strlen(move->from);
+    size_t length = rt_strlen(move->to);
+    struct dfs_old_name *name = rt_calloc(1, sizeof(*name));
+
+    if (name)
+        name->fullpath = rt_malloc(length + rt_strlen(rest) + 1);
+    if (name && name->fullpath)
+    {
+        rt_memcpy(name->fullpath, move->to, length);
+        rt_memcpy(name->fullpath + length, rest, rt_strlen(rest) + 1);
+        name->path = (fnode->path == fnode->fullpath) ? name->fullpath :
+                     rt_strdup(dfs_backend_path(fs, name->fullpath));
+    }
+    if (name == NULL || name->path == NULL)
+    {
+        if (name)
+            rt_free(name->fullpath);
+        rt_free(name);
+        return -ENOMEM;
+    }
+    name->next = fnode->old_names;
+    fnode->old_names = name;
+    dfs_fnode_set_busy_locked(fnode, DFS_FNODE_MOVING);
+    return 0;
+}
+
+/* Keeps what is open of what @move is about. What began before the move, in that
+ * folder or under the new name, has to be done first. */
+static int dfs_move_prepare(struct dfs_move *move, struct dfs_filesystem *fs)
+{
+    struct dfs_fnode *open[2] = { move->source, move->target };
+    int result = 0;
+    int i;
+
+    dfs_fm_lock();
+    for (i = 0; i < 2; i++)
+    {
+        /* Not a folder that is being listed, nor what was unmounted since. */
+        if (open[i] && (open[i]->type != FT_REGULAR ||
+                        open[i]->fs != fs || open[i]->fs_id != fs->id))
+            result = -EBUSY;
+    }
+    if (result == 0 && move->source)
+        result = dfs_move_keep_locked(move, move->source, fs);
+    i = 0;
+    while (i < DFS_FNODE_HASH_NR && result == 0)
+    {
+        struct dfs_fnode *fnode = NULL;
+        rt_list_t *n;
+
+        rt_list_for_each(n, &dfs_fm.head[i])
+        {
+            fnode = rt_list_entry(n, struct dfs_fnode, list);
+            if (fnode->busy == DFS_FNODE_MOVING)
+                ;   /* kept already */
+            else if (dfs_in_folder(fnode->fullpath, move->from))
+            {
+                if (fnode->busy || (fnode->fs == fs && fnode->fs_id == fs->id))
+                    break;
+            }
+            else if (fnode->busy && dfs_in_folder(fnode->fullpath, move->to))
+                break;
+            fnode = NULL;
+        }
+        if (fnode == NULL)
+        {
+            i++;
+            continue;
+        }
+        if (fnode->busy || fnode->opening || fnode->close_waiting)
+        {
+            if (dfs_fnode_wait_locked(fnode) < 0)
+                result = -EBUSY;
+            i = 0;
+            continue;
+        }
+        result = dfs_move_keep_locked(move, fnode, fs);
+    }
+    dfs_fm_unlock();
+    return result;
+}
+
+/* Caller holds the fnode lock. @fnode gets its last former names, and has those it
+ * had until now as such. */
+static void dfs_fnode_swap_names_locked(struct dfs_fnode *fnode)
+{
+    struct dfs_old_name *name = fnode->old_names;
+    char *path = fnode->path;
+    char *fullpath = fnode->fullpath;
+
+    fnode->path = name->path;
+    fnode->fullpath = name->fullpath;
+    name->path = path;
+    name->fullpath = fullpath;
+    rt_list_remove(&fnode->list);
+    rt_list_insert_after(&dfs_fm.head[bkdr_hash(fnode->fullpath)], &fnode->list);
+}
+
+/* The open file at move->to is replaced: it goes on without a name, as if it was
+ * unlinked. @hold has the name then. */
+static int dfs_move_target_begin(struct dfs_move *move, struct dfs_fnode *hold)
+{
+    struct stat from, to;
+    int result;
+
+    /* What else the backend would refuse, before anything changes. */
+    result = dfs_file_stat(move->from, &from);
+    if (result == 0)
+        result = dfs_file_stat(move->to, &to);
+    if (result < 0)
+        return result;
+    if (S_ISDIR(from.st_mode))
+        return -ENOTDIR;
+    if (!(to.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) &&
+        (move->target->fs->ops->flags & DFS_FS_FLAG_KEEP_RDONLY))
+        return -EACCES;     /* as dfs_file_unlink() */
+
+    dfs_fm_lock();
+    result = dfs_fnode_set_aside_locked(move->target, RT_TRUE, hold);
+    if (result == 0)
+    {
+        move->target->flags |= DFS_FNODE_F_UNLINKED;
+        dfs_fm.unlinked++;
+    }
+    dfs_fm_unlock();
+    return result;
+}
+
+/* The backend did not rename the other file: this one gets its name back. */
+static void dfs_move_target_back(struct dfs_move *move, struct dfs_fnode *hold)
+{
+    struct dfs_fnode *fnode = move->target;
+    struct dfs_filesystem *fs = fnode->fs;
+    const char *path = fnode->old_names->path;
+    int result = fs->ops->rename_open ? fs->ops->rename_open(fs, fnode, path) :
+                                        fs->ops->rename(fs, fnode->path, path);
+
+    dfs_fm_lock();
+    fnode->flags &= ~DFS_FNODE_F_UNLINKED;
+    dfs_fm.unlinked--;
+    if (result == 0)
+    {
+        rt_list_remove(&hold->list);
+        dfs_fnode_swap_names_locked(fnode);
+    }
+    else
+    {
+        /* Not deleted by its last close. */
+        LOG_E("%s is %s now: %d", move->to, fnode->fullpath, result);
+    }
+    dfs_fm_unlock();
+}
+
+/* @moved: the backend did it. Then what was open under the old name has the new
+ * one, not @hold. */
+static void dfs_move_end(struct dfs_move *move, rt_bool_t moved, struct dfs_fnode *hold)
+{
+    struct dfs_move **m = &dfs_fm.moves;
+    int i;
+
+    dfs_fm_lock();
+    if (moved && move->source)
+        rt_list_remove(&hold->list);
+    for (i = 0; i < DFS_FNODE_HASH_NR; i++)
+    {
+        rt_list_t *n = dfs_fm.head[i].next;
+
+        while (n != &dfs_fm.head[i])
+        {
+            struct dfs_fnode *fnode = rt_list_entry(n, struct dfs_fnode, list);
+            struct dfs_old_name *name = fnode->old_names;
+
+            n = n->next;
+            if (fnode->busy != DFS_FNODE_MOVING ||
+                (fnode != move->source && !dfs_in_folder(fnode->fullpath, move->from)))
+                continue;
+            if (moved)
+            {
+                dfs_fnode_swap_names_locked(fnode);
+            }
+            else
+            {
+                fnode->old_names = name->next;
+                dfs_old_name_free(name);
+            }
+            dfs_fnode_clear_busy_locked(fnode);
+        }
+    }
+    if (move->source && move->source->busy)
+        dfs_fnode_clear_busy_locked(move->source);      /* it was not kept */
+    if (move->target)
+        dfs_fnode_clear_busy_locked(move->target);
+    while (*m != move)
+        m = &(*m)->next;
+    *m = move->next;
+    dfs_fm.moves_done++;
+    dfs_fnode_wake_locked();
+    dfs_fm_unlock();
 }
 
 /**
@@ -1145,8 +1993,12 @@ int dfs_file_stat(const char *path, struct stat *buf)
 int dfs_file_rename(const char *oldpath, const char *newpath)
 {
     int result = RT_EOK;
+    struct dfs_fnode *hold[2] = { NULL, NULL };
     struct dfs_filesystem *oldfs = NULL, *newfs = NULL;
     char *oldfullpath = NULL, *newfullpath = NULL;
+    struct dfs_move move;
+    rt_bool_t moving = RT_FALSE;
+    rt_bool_t aside = RT_FALSE;     /* the open file that is replaced */
 
     newfullpath = NULL;
     oldfullpath = NULL;
@@ -1158,33 +2010,48 @@ int dfs_file_rename(const char *oldpath, const char *newpath)
         goto __exit;
     }
 
-    /* A name unlinked while open is gone (ENOENT); one being renamed onto
-     * cannot be replaced until its last close deletes it (EBUSY). */
-    if (dfs_path_unlinked(oldfullpath))
-    {
-        result = -ENOENT;
-        goto __exit;
-    }
-    if (dfs_file_is_open((const char *)oldfullpath))
-    {
-        result = -EBUSY;
-        goto __exit;
-    }
-
     newfullpath = dfs_normalize_path(NULL, newpath);
     if (newfullpath == NULL)
     {
         result = -ENOENT;
         goto __exit;
     }
-    if (dfs_path_unlinked(newfullpath))
+
+    /* Nothing to do for the same name, if it exists. */
+    if (rt_strcmp(oldfullpath, newfullpath) == 0)
     {
-        result = -EBUSY;
-        goto __exit;
+        struct stat st;
+
+        result = dfs_file_stat(oldfullpath, &st);
+        rt_free(oldfullpath);
+        rt_free(newfullpath);
+        return result;
     }
 
-    oldfs = dfs_filesystem_lookup(oldfullpath);
-    newfs = dfs_filesystem_lookup(newfullpath);
+    if (dfs_in_folder(newfullpath, oldfullpath))
+    {
+        /* A folder into itself. */
+        rt_free(oldfullpath);
+        rt_free(newfullpath);
+        return -EINVAL;
+    }
+
+    hold[0] = dfs_hold_create(oldfullpath);
+    hold[1] = dfs_hold_create(newfullpath);
+    if (hold[0] == NULL || hold[1] == NULL)
+    {
+        result = -ENOMEM;
+        goto __exit;
+    }
+    move.from = oldfullpath;
+    move.to = newfullpath;
+    result = dfs_hold_names_begin(hold, &move);
+    if (result < 0)
+        goto __exit;
+    moving = RT_TRUE;
+
+    oldfs = dfs_filesystem_get(oldfullpath);
+    newfs = dfs_filesystem_get(newfullpath);
 
     if ((oldfs == NULL) || (newfs == NULL))
     {
@@ -1194,40 +2061,70 @@ int dfs_file_rename(const char *oldpath, const char *newpath)
 
     if (oldfs == newfs)
     {
+        const char *from = dfs_backend_path(oldfs, oldfullpath);
+        const char *to = dfs_backend_path(newfs, newfullpath);
+
         if (oldfs->ops->rename == NULL)
         {
             result = -ENOSYS;
         }
-        else
+        else if (rt_strcmp(oldfullpath, oldfs->path) == 0 ||
+                 rt_strcmp(newfullpath, newfs->path) == 0 ||
+                 dfs_filesystem_has_submount(oldfullpath) ||
+                 dfs_filesystem_has_submount(newfullpath))
+        {
+            result = -EBUSY;        /* the mount point or contains one */
+        }
+        else if (dfs_in_folder(oldfullpath, newfullpath))
+        {
+            struct stat st;
+
+            /* The folder that it is in. */
+            result = dfs_file_stat(oldfullpath, &st);
+            if (result == 0)
+                result = -ENOTEMPTY;
+        }
+        else if ((result = dfs_move_prepare(&move, oldfs)) == 0 && move.target &&
+                 (result = dfs_move_target_begin(&move, hold[1])) == 0)
+        {
+            aside = RT_TRUE;
+        }
+        if (result == 0)
         {
             int attempt;
 
             for (attempt = 0; attempt < 2; attempt++)
             {
-                if (oldfs->ops->flags & DFS_FS_FLAG_FULLPATH)
-                    result = oldfs->ops->rename(oldfs, oldfullpath, newfullpath);
+                if (move.source && oldfs->ops->rename_open)
+                    result = oldfs->ops->rename_open(oldfs, move.source, to);
                 else
-                    /* use sub directory to rename in file system */
-                    result = oldfs->ops->rename(oldfs,
-                                                dfs_subdir(oldfs->path, oldfullpath),
-                                                dfs_subdir(newfs->path, newfullpath));
-                if (result != -EEXIST || attempt)
+                    result = oldfs->ops->rename(oldfs, from, to);
+                if ((result != -EEXIST && result != -ENOTEMPTY) || attempt)
                     break;
-                /* POSIX rename() replaces an existing file; FAT and tmpfs
-                 * refuse, which broke "write tmp, rename over" saves. Not
-                 * atomic: the target is unlinked first (refused while it is
-                 * open), so a crash in between leaves only the source. */
+                /* POSIX rename() replaces an existing file, or an empty
+                 * folder; FAT and tmpfs refuse, which broke "write tmp,
+                 * rename over" saves. A folder may only have deleted files
+                 * that are open. Not atomic: the target is unlinked
+                 * first, so a crash in between leaves only the source. */
                 {
                     struct stat ost, nst;
 
-                    if (rt_strcmp(oldfullpath, newfullpath) == 0 ||
-                        dfs_file_stat(oldfullpath, &ost) < 0 ||
-                        dfs_file_stat(newfullpath, &nst) < 0 ||
-                        S_ISDIR(ost.st_mode) || S_ISDIR(nst.st_mode))
+                    if (dfs_file_stat(oldfullpath, &ost) < 0 ||
+                        dfs_file_stat(newfullpath, &nst) < 0)
                         break;
-                    result = dfs_file_do_unlink(newfullpath, 0);
+                    if (S_ISDIR(ost.st_mode) != S_ISDIR(nst.st_mode))
+                    {
+                        result = S_ISDIR(ost.st_mode) ? -ENOTDIR : -EISDIR;
+                        break;
+                    }
+                    if (S_ISDIR(nst.st_mode))
+                        dfs_leave_folder(newfullpath);
+                    result = dfs_backend_unlink(newfs, newfullpath);
                     if (result < 0)
                         break;
+#if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
+                    inotify_handler_filechange(NTY_FILE_RM, newfullpath);
+#endif // CHERRY_USB_DEVICE_ENABLE_CLASS_MTP
                 }
             }
         }
@@ -1238,13 +2135,29 @@ int dfs_file_rename(const char *oldpath, const char *newpath)
     }
 
 __exit:
+    if (aside && result < 0)
+        dfs_move_target_back(&move, hold[1]);
+    if (moving)
+        dfs_move_end(&move, result == 0, hold[1]);
+    dfs_hold_end(hold[0]);
+    dfs_hold_end(hold[1]);
 #if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
     if (result == 0) {
+        if (aside)
+            inotify_handler_filechange(NTY_FILE_RM, newfullpath);
         inotify_handler_filechange(NTY_FILE_RM, oldfullpath);
         inotify_handler_filechange(NTY_FILE_ADD, newfullpath);
     }
 #endif // CHERRY_USB_DEVICE_ENABLE_CLASS_MTP
 
+    if (oldfs)
+    {
+        dfs_filesystem_put(oldfs);
+    }
+    if (newfs)
+    {
+        dfs_filesystem_put(newfs);
+    }
     if (oldfullpath)
     {
         rt_free(oldfullpath);
@@ -1278,30 +2191,22 @@ int dfs_file_ftruncate(struct dfs_fd *fd, off_t length)
     if ((fd->flags & O_ACCMODE) == O_RDONLY)
         return -EBADF;
 
-    if (fd->fnode->fops->ioctl == NULL)
-        return -ENOSYS;
-
-    result = fd->fnode->fops->ioctl(fd, RT_FIOFTRUNCATE, (void*)&length);
-
-    /* update current size */
-    if (result == 0)
-    {
-        fd->fnode->size = length;
+    /* The backend sets fnode->size, under the lock of its writes. */
+    result = dfs_file_ioctl(fd, RT_FIOFTRUNCATE, (void*)&length);
 #if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
+    if (result == 0)
         inotify_handler_filechange(NTY_FILE_CHG, fd->fnode->fullpath);
 #endif // CHERRY_USB_DEVICE_ENABLE_CLASS_MTP
-    }
 
     return result;
 }
 
+/* For devices. The pages of a regular file come from dfs_map_open(). */
 int dfs_file_mmap2(struct dfs_fd *fd, struct dfs_mmap2_args *mmap2)
 {
     int ret;
     if (!fd || !mmap2) return -EINVAL;
-    if ((fd->fnode->type != FT_DEVICE && fd->fnode->type != FT_REGULAR) ||
-        !fd->fnode->fops->ioctl) return -ENODEV;
-    /* tmpfs regular files provide mmap through this backend operation. */
+    if (fd->fnode->type != FT_DEVICE || !fd->fnode->fops->ioctl) return -ENODEV;
     ret = fd->fnode->fops->ioctl(fd, RT_FIOMMAP2, mmap2);
     if (ret == -ENOSYS || ret == -EOPNOTSUPP) return -ENODEV;
     return ret > 0 ? -ret : ret;
@@ -1395,7 +2300,7 @@ void cat(const char *filename)
 {
     struct dfs_fd fd;
     int length = 0;
-    char buffer[81];
+    char buffer[80];
 
     fd_init(&fd);
     if (dfs_file_open(&fd, filename, O_RDONLY) < 0)
@@ -1407,12 +2312,10 @@ void cat(const char *filename)
 
     do
     {
-        rt_memset(buffer, 0x0, sizeof(buffer));
-        length = dfs_file_read(&fd, (void *)buffer, sizeof(buffer) - 1);
+        length = dfs_file_read(&fd, (void *)buffer, sizeof(buffer));
         if (length > 0)
         {
-            buffer[length] = '\0';
-            write(STDOUT_FILENO, (void *)buffer, sizeof(buffer));
+            write(STDOUT_FILENO, (void *)buffer, length);
         }
     } while (length > 0);
 
@@ -1749,18 +2652,27 @@ static int dfs_flock_range(struct dfs_fd *fd, const struct flock *fl, off_t *sta
     default:
         return -EINVAL;
     }
+    /* base is not negative: only a sum that is too large can overflow. */
+    if (fl->l_start > DFS_OFF_MAX - base)
+        return -EOVERFLOW;
     s = base + fl->l_start;
+    if (s < 0)
+        return -EINVAL;
     if (fl->l_len > 0)
-        e = s + fl->l_len - 1;
+    {
+        if (fl->l_len - 1 > DFS_OFF_MAX - s)
+            return -EOVERFLOW;
+        e = s + (fl->l_len - 1);
+    }
     else if (fl->l_len == 0)
         e = DFS_OFF_MAX;
     else
     {
         e = s - 1;
         s = s + fl->l_len;
+        if (s < 0)
+            return -EINVAL;
     }
-    if (s < 0 || e < s)
-        return -EINVAL;
     *start = s;
     *end = e;
     return 0;

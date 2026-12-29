@@ -25,4 +25,9 @@ extern const struct dfs_mount_tbl mount_table[];
 
 extern char working_directory[];
 
+#if defined (CHERRY_USB_DEVICE_ENABLE_CLASS_MTP)
+/* dfs_fd.flags: written to since the last notification */
+#define DFS_F_MTP_DIRTY 0x10000000U
+#endif
+
 #endif

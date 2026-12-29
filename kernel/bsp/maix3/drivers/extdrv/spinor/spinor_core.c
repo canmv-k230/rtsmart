@@ -55,13 +55,16 @@ static rt_err_t ready(struct spinor_flash *flash, rt_uint32_t timeout_ms, rt_uin
     rt_err_t error;
     flash->needs_wait = RT_TRUE;
     do {
+        /* Look at the clock before the status: between the two this thread may
+         * lose the CPU for much longer than the flash needs. */
+        rt_bool_t late = (rt_tick_t)(rt_tick_get() - began) >= allowance;
         error = read_register(flash, SPINOR_OP_READ_STATUS, &status);
         if (error) return error;
         if ((status & SPINOR_STATUS_BUSY) == 0) {
             flash->needs_wait = RT_FALSE;
             return RT_EOK;
         }
-        if ((rt_tick_t)(rt_tick_get() - began) >= allowance) break;
+        if (late) break;
         if (spin_us >= POLL_US) {
             spinor_bus_delay_us(POLL_US);
             spin_us -= POLL_US;

@@ -97,6 +97,25 @@ if RT_USING_DFS
             bool "Enable sector erase feature"
             default n
 
+        # ff.c allocates the cache with ff_memalloc(), which is only there with
+        # LFN_3. With the others ffconf.h turns the cache off.
+        config RT_DFS_ELM_CACHE_KB
+            int "Cache for each volume, in KB (0: none)"
+            depends on RT_DFS_ELM_USE_LFN_3
+            range 0 4096
+            default 256
+            help
+                Cache for the FAT, the allocation bitmap and directories, with
+                read-ahead and delayed writes. Without it, every access to them
+                is a transfer of one sector, and opening or creating a file in a
+                directory of some hundred files takes tens of milliseconds.
+                Changes are written by fsync() and close(), as before.
+                Files read from start to end in pieces of less than 16 KB go
+                through it as well. Writes of file data do not. The memory
+                is allocated as it gets used and freed when unmounting.
+                The least is 128 KB, or 1024 KB if the maximum sector size is 4096.
+                A smaller value other than 0 is raised to that.
+
         config RT_DFS_ELM_REENTRANT
             bool "Enable the reentrancy (thread safe) of the FatFs module"
             default y
@@ -166,6 +185,40 @@ if RT_USING_DFS
         bool "Enable JFFS2 transparent zlib compression"
         depends on RT_USING_DFS_JFFS2
         default y
+
+    config RT_JFFS2_NODE_POOL_KB
+        int "Memory reserved for JFFS2 records, in KB"
+        depends on RT_USING_DFS_JFFS2
+        range 0 16384
+        default 256
+        help
+            JFFS2 keeps records in memory for the files and for each node on the
+            flash. This much is reserved for them at the first mount, for all
+            volumes together, and kept until the last unmount. Use a power of
+            two: the page allocator rounds other sizes up.
+
+            It is not a limit. More pages are added when it is used up, and given
+            back when they are empty. The reserve keeps JFFS2 working when other
+            programs use up the memory. 0 reserves nothing.
+
+            Per node 24 bytes, and 72 more while its file is open; per file about
+            100. A write makes at least one node for each 4 KB. 12 MB of large
+            files need 60 KB, or 250 KB when all are open. 6000 small files need
+            0.8 MB, and an open log of 30000 lines, each written on its own,
+            2.9 MB.
+
+    config RT_JFFS2_READ_CACHE_KB
+        int "JFFS2 read cache for each volume, in KB (0: none)"
+        depends on RT_USING_DFS_JFFS2
+        range 0 4096
+        default 64
+        help
+            JFFS2 checks and decompresses a node as a whole, up to 4 KB, also when
+            a program reads only a few bytes of it. The cache keeps such nodes for
+            the next reads. Without it, reading a file in small pieces reads each
+            node again for every piece. Reads of whole nodes do not fill it.
+            The memory is allocated as it gets used and freed when unmounting.
+            The least is 16 KB. A smaller value other than 0 is raised to that.
 
     config RT_USING_DFS_NFS
         bool "Using NFS v3 client file system"

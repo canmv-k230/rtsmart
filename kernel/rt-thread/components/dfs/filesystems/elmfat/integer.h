@@ -26,9 +26,9 @@ typedef short			SHORT;
 typedef unsigned short	WORD;
 typedef unsigned short	WCHAR;
 
-/* These types MUST be 32-bit */
-typedef long			LONG;
-typedef unsigned long	DWORD;
+/* These types MUST be 32-bit. (long has 64 bits on RV64) */
+typedef int				LONG;
+typedef unsigned int	DWORD;
 
 /* This type MUST be 64-bit (Remove this for C89 compatibility) */
 typedef unsigned long long QWORD;

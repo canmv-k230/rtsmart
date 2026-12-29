@@ -27,9 +27,7 @@ EXTRA = r'''
 #define RT_LWP_MAX_NR 8
 #define ENOIOCTLCMD 515
 #define INIT_DEVICE_EXPORT(fn) int test_##fn(void) { return fn(); }
-#define rt_memcpy memcpy
 #define rt_memcmp memcmp
-#define rt_strlen strlen
 #define rt_spin_lock(l) ((void)0)
 #define rt_spin_unlock(l) ((void)0)
 #define _LWP_NSIG_WORDS 1
@@ -129,6 +127,9 @@ _Thread_local int test_critical_depth;
 static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
 void dfs_fd_lock(void) { pthread_mutex_lock(&fd_lock); }
 void dfs_fd_unlock(void) { pthread_mutex_unlock(&fd_lock); }
+static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+void dfs_lock(void) { pthread_mutex_lock(&table_lock); }
+void dfs_unlock(void) { pthread_mutex_unlock(&table_lock); }
 struct lwp_avl_struct test_pids[RT_LWP_MAX_NR];
 _Thread_local struct rt_lwp *test_current;
 _Thread_local struct rt_thread test_thread;
@@ -953,13 +954,16 @@ def main():
             (build/name).write_text('#include "stubs.h"\n')
         (build/'dfs_poll.h').write_text('#include \"stubs.h\"\n#include <dfs_file.h>\n')
         (build/'dfs_posix.h').write_text('#include <dfs_file.h>\n')
-        env=base.ENV.replace('void dfs_fd_lock(void) {}','').replace('void dfs_fd_unlock(void) {}','')
+        env=base.ENV
+        for stub in ('dfs_fd_lock','dfs_fd_unlock','dfs_lock','dfs_unlock'):
+            assert f'void {stub}(void) {{}}' in env
+            env=env.replace(f'void {stub}(void) {{}}','')
         env=env.replace('    strncpy(object->name, name, RT_NAME_MAX);','    rt_enter_critical();\n    strncpy(object->name, name, RT_NAME_MAX);')
         env=env.replace('    rt_list_insert_after(&devices.object_list, &object->list);','    rt_list_insert_after(&devices.object_list, &object->list);\n    rt_exit_critical();\n    test_object_published(object);')
         env=env.replace('{ rt_list_remove(&object->list); }','{ rt_enter_critical(); rt_list_remove(&object->list); rt_exit_critical(); }')
         (build/'env.c').write_text(env)
         (build/'test.c').write_text(CASES)
-        sources=[base.RTT/'src/device.c',base.DFS/'src/dfs_file.c',base.DFS/'filesystems/devfs/devfs.c']
+        sources=[base.RTT/'src/device.c',base.DFS/'src/dfs_file.c',base.DFS/'src/dfs_common.c',base.DFS/'filesystems/devfs/devfs.c']
         sources += [TTY/name for name in ('pty.c','tty.c','tty_ldisc.c','n_tty.c','tty_ioctl.c')]
         sources += [base.RTT/'components/lwp/lwp_setsid.c', build/'env.c',build/'test.c']
         cc=[os.environ.get('CC','cc'),'-std=gnu11','-Wall','-Dsetsid=pty_test_setsid','-Wno-unused-function','-Wno-unused-variable',

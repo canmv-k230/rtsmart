@@ -590,6 +590,7 @@ static bool inspect_user_mapping(struct rt_lwp *owner, void *logical,
     *cacheable = area->type == MM_AREA_TYPE_PHY_CACHED ||
                  area->type == MM_AREA_TYPE_SHM ||
                  area->type == MM_AREA_TYPE_DATA ||
+                 area->type == MM_AREA_TYPE_FILE ||
                  area->type == MM_AREA_TYPE_TEXT;
     *klogical = (void *)(physical_start - (uintptr_t)PV_OFFSET);
     valid = true;

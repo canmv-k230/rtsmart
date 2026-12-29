@@ -90,6 +90,8 @@ typedef DWORD FSIZE_t;
 
 /* File system object structure (FATFS) */
 
+typedef struct _MCACHE MCACHE;	/* Sector cache */
+
 typedef struct {
 	BYTE	fs_type;		/* File system type (0:N/A) */
 	BYTE	drv;			/* Physical drive number */
@@ -111,10 +113,10 @@ typedef struct {
 #if _FS_REENTRANT
 	_SYNC_t	sobj;			/* Identifier of sync object */
 	volatile UINT sync_refs;	/* Number of admitted file system operations */
+#endif
 	volatile UINT object_refs;	/* Number of open file and directory objects */
 	volatile BYTE unmounting;	/* Reject new operations while unmounting */
 	volatile BYTE reclaim_state;	/* Deferred volume object reclamation state */
-#endif
 #if !_FS_READONLY
 	DWORD	last_clst;		/* Last allocated cluster */
 	DWORD	free_clst;		/* Number of free clusters */
@@ -133,6 +135,9 @@ typedef struct {
 	DWORD	fatbase;		/* FAT base sector */
 	DWORD	dirbase;		/* Root directory base sector/cluster */
 	DWORD	database;		/* Data base sector */
+#if _FS_METACACHE
+	MCACHE*	mc;				/* Sector cache (0:not available) */
+#endif
 	DWORD	winsect;		/* Current sector appearing in the win[] */
 	BYTE	win[_MAX_SS];	/* Disk access window for Directory, FAT (and file data at tiny cfg) */
 } FATFS;
@@ -168,6 +173,7 @@ typedef struct {
 	BYTE	flag;			/* File status flags */
 	BYTE	err;			/* Abort flag (error code) */
 	FSIZE_t	fptr;			/* File read/write pointer (Zeroed on file open) */
+	FSIZE_t	rnext;			/* Where the last f_read() ended */
 	DWORD	clust;			/* Current cluster of fpter (invalid when fprt is 0) */
 	DWORD	sect;			/* Sector number appearing in buf[] (0:invalid) */
 #if !_FS_READONLY
@@ -323,10 +329,12 @@ int ff_cre_syncobj (BYTE vol, _SYNC_t* sobj);	/* Create a sync object */
 int ff_req_grant (_SYNC_t sobj);				/* Lock sync object */
 void ff_rel_grant (_SYNC_t sobj);				/* Unlock sync object */
 int ff_del_syncobj (_SYNC_t sobj);				/* Delete a sync object */
+#endif
+
+/* Unmounting while files are open: the volume object stays until the last one is closed */
 void ff_prepare_unmount (FATFS* fs);			/* Drain operations before deleting sync object */
 int ff_finish_unmount (FATFS* fs);			/* Mark detached and report whether it can be freed */
 int ff_forget_object (FATFS* fs);			/* Drop an object from a detached volume */
-#endif
 
 
 

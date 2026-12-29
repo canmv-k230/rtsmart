@@ -165,18 +165,77 @@ extern rt_err_t ota_try_register_bin_ab(void);
 extern const char *ota_bin_ab_fstype(void);
 #endif
 
+/* May a /data partition without a file system be formatted? */
+static bool mnt_data_format_due(void)
+{
+#if defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
+    return true;
+#elif defined(CONFIG_RT_AUTO_RESIZE_PARTITION)
+    /* Only the partition that config.c created */
+    int fd = open(DATA_FORMAT_MARKER_PATH, O_RDONLY);
+
+    if (0 <= fd) {
+        close(fd);
+        return true;
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
+/* Mount /data. A partition that was created for it, by this boot or by one that
+ * left the marker, and has no file system yet is formatted. One that cannot be
+ * read never is: it may be full of recordings. */
+int mnt_mount_data(bool created)
+{
+    const struct dfs_mount_tbl *tbl;
+    int err;
+
+    if (g_sysctl_boot_mode >= SYSCTL_BOOT_MAX)
+        return -EINVAL;
+    for (tbl = auto_mount_table[g_sysctl_boot_mode]; tbl->path; tbl++) {
+        if (0 == rt_strcmp("/data", tbl->path))
+            break;
+    }
+    if (!tbl->path)
+        return -ENODEV;
+
+    err = dfs_mount(tbl->device_name, tbl->path, tbl->filesystemtype, tbl->rwflag, tbl->data) ? errno : 0;
+    if ((-ENOENT == err) && (created || mnt_data_format_due())) {
+        rt_kprintf("%s has no file system, formatting it for /data\n", tbl->device_name);
+        err = dfs_mkfs(tbl->filesystemtype, tbl->device_name);
+        if (0 == err) {
+            err = dfs_mount(tbl->device_name, tbl->path, tbl->filesystemtype, tbl->rwflag, tbl->data) ? errno : 0;
+        }
+    }
+
+    if (0 == err) {
+        g_fs_mount_data_succ = true;
+        return 0;
+    }
+
+    if (-ENODEV == err) {
+        rt_kprintf("no partition %s for /data\n", tbl->device_name);
+    } else {
+        rt_kprintf("mount %s on /data failed, error %d.\n", tbl->device_name, err);
+    }
+    if (-ENOENT == err) {
+        /* The address is an argument, it is full of '%' */
+        rt_kprintf("%s has no file system, please format it as exFAT or FAT32.\nRefer to %s\n", tbl->device_name,
+                   "https://support.microsoft.com/zh-cn/windows/"
+                   "%E5%88%9B%E5%BB%BA%E5%92%8C%E6%A0%BC%E5%BC%8F%E5%8C%96%E7%A1%AC%E7%9B%98%E5%88%86%E5%"
+                   "8C%BA-bbb8e185-1bda-ecd1-3465-c9728f7d7d2e");
+    }
+    return err;
+}
+
 static void mnt_mount_table(void)
 {
     int ret;
     int err                     = 0;
-    int fd                      = -1;
-    int mkfs_for_data_partition = 0;
-    bool format_data_partition  = false;
 #ifdef CONFIG_ENABLE_OTA
     bool has_bin_ab             = false;
-#endif
-#if defined(CONFIG_RT_AUTO_RESIZE_PARTITION)
-    bool auto_mkfs_marker       = false;
 #endif
 
     sysctl_boot_mode_e          boot_mode;
@@ -203,6 +262,12 @@ static void mnt_mount_table(void)
             break;
         }
 
+        if (0x00 == rt_strcmp("/data", mnt_tbl->path)) {
+            mnt_mount_data(false);
+            mnt_tbl++;
+            continue;
+        }
+
 #ifdef CONFIG_ENABLE_OTA
         if (has_bin_ab && rt_strcmp(mnt_tbl->path, "/bin") == 0) {
             dev_name = "bin_ab";
@@ -218,55 +283,11 @@ static void mnt_mount_table(void)
         if (ret != 0)
             err = errno;
         if (ret == 0) {
-            if (0x00 == rt_strcmp("/data", mnt_tbl->path)) {
-                g_fs_mount_data_succ = true;
-            } else if (0x00 == rt_strcmp("/sdcard", mnt_tbl->path)) {
+            if (0x00 == rt_strcmp("/sdcard", mnt_tbl->path)) {
                 g_fs_mount_sdcard_succ = true;
             }
         } else {
             rt_kprintf("mount fs[%s] on %s failed(%d), error %d.\n", fs_type, mnt_tbl->path, ret, err);
-
-            if ((0x00 == rt_strncmp("/data", mnt_tbl->path, sizeof("/data") - 1))
-                && (0x00 == rt_strncmp("elm", mnt_tbl->filesystemtype, sizeof("elm") - 1))) {
-
-#if defined(CONFIG_RT_AUTO_RESIZE_PARTITION)
-                if (0 <= (fd = open("/bin/auto_mkfs_data", O_RDONLY))) {
-                    close(fd);
-                    auto_mkfs_marker = true;
-                    format_data_partition = true;
-                }
-
-#if defined(CONFIG_RT_AUTO_RESIZE_PARTITION_ALWAYS)
-                format_data_partition = true;
-#endif
-
-                if (format_data_partition && (0x00 == mkfs_for_data_partition)) {
-                    mkfs_for_data_partition = 1;
-
-                    rt_kprintf("\033[31mStart format partition[2] to fat, it will took a long time, DO NOT POWEROFF "
-                               "THE BOARD, PLEASE WAIT IT DONE\033[0m\n");
-                    int mkfs_ret = dfs_mkfs("elm", mnt_tbl->device_name);
-                    if (RT_EOK == mkfs_ret) {
-                        if (auto_mkfs_marker &&
-                            (0 != unlink("/bin/auto_mkfs_data"))) {
-                            rt_kprintf("remove /bin/auto_mkfs_data failed\n");
-                        }
-                        rt_kprintf("\n\n\033[32mformat done.\033[0m\n");
-                        mnt_tbl--;
-                    } else {
-                        rt_kprintf("\n\n\033[31mformat failed (%d), errno %d.\033[0m\n",
-                                   mkfs_ret, errno);
-                    }
-                }
-#endif
-
-                if ((-19) == err && !format_data_partition) {
-                    rt_kprintf("Please format the partition[2] to FAT32.\nRefer to "
-                               "https://support.microsoft.com/zh-cn/windows/"
-                               "%E5%88%9B%E5%BB%BA%E5%92%8C%E6%A0%BC%E5%BC%8F%E5%8C%96%E7%A1%AC%E7%9B%98%E5%88%86%E5%"
-                               "8C%BA-bbb8e185-1bda-ecd1-3465-c9728f7d7d2e\n");
-                }
-            }
         }
 
         mnt_tbl++;

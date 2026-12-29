@@ -75,6 +75,7 @@ struct rt_mtd_nand_driver_ops
 };
 
 rt_err_t rt_mtd_nand_register_device(const char *name, struct rt_mtd_nand_device *device);
+rt_bool_t rt_mtd_is_nand_device(rt_device_t dev);
 
 rt_inline rt_uint32_t rt_mtd_nand_read_id(struct rt_mtd_nand_device *device)
 {

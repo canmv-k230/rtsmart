@@ -2,9 +2,9 @@
 """Check the errno that open() of a /dev node reports.
 
 Compiles the production rt-thread/src/device.c, dfs/src/dfs_file.c,
-dfs/filesystems/devfs/devfs.c and, as a driver whose fops->open wraps
-rt_device_open(), drivers/bluetooth/bt_hci.c unmodified against RT-Thread
-stubs and opens
+dfs/src/dfs_common.c, dfs/filesystems/devfs/devfs.c, drivers/misc/rt_dev_bus.c
+and, as a driver whose fops->open wraps rt_device_open(),
+drivers/bluetooth/bt_hci.c unmodified against RT-Thread stubs and opens
 devices through dfs_file_open(), on the first open of a path (devfs opens the
 driver) and on later opens (dfs_file_open() calls the driver's fops->open
 directly). The RT_E* codes and device flags are taken from rtdef.h.
@@ -13,6 +13,10 @@ directly). The RT_E* codes and device flags are taken from rtdef.h.
   included; codes that are not an errno (MPP K_ERR_*) become EIO.
 - rt_device_ops open/init speak RT-Thread codes, which devfs translates;
   -RT_ENOSYS from the open op is still a successful open.
+- A bus is a folder: mkdir() makes it and O_DIRECTORY opens it, which is what
+  mounting /dev/shm does (mnt.c, dfs_mount()). O_DIRECTORY on any other device
+  is ENOTDIR and does not reach its driver.
+- read() and write() of a disk count bytes, while its driver counts sectors.
 Run with python3 -B kernel/bsp/maix3/testcase/host/test_devfs_open.py.
 """
 from pathlib import Path
@@ -73,6 +77,7 @@ typedef int16_t rt_int16_t;
 typedef uint16_t rt_uint16_t;
 typedef int32_t rt_int32_t;
 typedef uint32_t rt_uint32_t;
+typedef uint64_t rt_uint64_t;
 typedef rt_ubase_t rt_size_t;
 typedef rt_base_t rt_off_t;
 typedef int rt_bool_t;
@@ -84,6 +89,8 @@ typedef int rt_bool_t;
 #define rt_inline static inline
 #define RTM_EXPORT(symbol)
 #define RT_ASSERT(x) assert(x)
+#define RT_ALIGN_SIZE 8
+#define RT_ALIGN(size, align) (((size) + (align) - 1) & ~((align) - 1))
 #define LOG_D(...) ((void)0)
 #define LOG_I(...) ((void)0)
 #define LOG_W(...) ((void)0)
@@ -115,6 +122,7 @@ static inline void rt_list_insert_before(rt_list_t *l, rt_list_t *n)
     l->prev->next = n; n->prev = l->prev; l->prev = n; n->next = l;
 }
 static inline int rt_list_isempty(const rt_list_t *l) { return l->next == l; }
+#define rt_list_for_each(pos, head) for (pos = (head)->next; pos != (head); pos = pos->next)
 
 enum rt_object_class_type { RT_Object_Class_Device = 0x09, RT_Object_Class_Static = 0x80 };
 struct rt_object { char name[RT_NAME_MAX]; rt_uint8_t type; rt_uint8_t flag; rt_list_t list; };
@@ -124,7 +132,10 @@ struct rt_object_information *rt_object_get_information(enum rt_object_class_typ
 void rt_object_init(struct rt_object *object, enum rt_object_class_type type, const char *name);
 void rt_object_detach(rt_object_t object);
 static inline rt_uint8_t rt_object_get_type(rt_object_t object) { return object->type & ~RT_Object_Class_Static; }
-static inline rt_bool_t rt_object_is_systemobject(rt_object_t object) { return 1; }
+static inline rt_bool_t rt_object_is_systemobject(rt_object_t object)
+{
+    return (object->type & RT_Object_Class_Static) != 0;
+}
 
 struct rt_wqueue { rt_uint32_t flag; rt_list_t waiting_list; };
 typedef struct rt_wqueue rt_wqueue_t;
@@ -166,6 +177,8 @@ enum rt_device_class_type {
     RT_Device_Class_Bus = 31,
 };
 typedef struct rt_device *rt_device_t;
+#define RT_DEVICE_CTRL_BLK_GETGEOME 0x11
+struct rt_device_blk_geometry { rt_uint64_t sector_count; rt_uint32_t bytes_per_sector, block_size; };
 struct rt_device_ops {
     rt_err_t (*init)(rt_device_t dev);
     rt_err_t (*open)(rt_device_t dev, rt_uint16_t oflag);
@@ -190,7 +203,12 @@ struct rt_device {
     void *user_data;
 };
 rt_device_t rt_device_find(const char *name);
+rt_device_t rt_device_create(int type, int attach_size);
+void rt_device_destroy(rt_device_t dev);
 rt_err_t rt_device_register(rt_device_t dev, const char *name, rt_uint16_t flags);
+rt_err_t rt_device_unregister(rt_device_t dev);
+rt_device_t rt_device_bus_create(char *name, int attach_size);
+rt_err_t rt_device_bus_destroy(rt_device_t dev);
 rt_err_t rt_device_open(rt_device_t dev, rt_uint16_t oflag);
 rt_err_t rt_device_close(rt_device_t dev);
 rt_size_t rt_device_read(rt_device_t dev, rt_off_t pos, void *buffer, rt_size_t size);
@@ -230,7 +248,9 @@ static inline rt_err_t rt_get_errno(void) { return test_errno; }
 #define rt_strcmp strcmp
 #define rt_strncmp strncmp
 #define rt_strncpy strncpy
+#define rt_strlen strlen
 #define rt_memset memset
+#define rt_memcpy memcpy
 #define rt_snprintf snprintf
 #define rt_kprintf(...) ((void)0)
 """
@@ -242,10 +262,12 @@ ENV = r"""
 #include <dfs_file.h>
 
 rt_err_t test_errno;
-/* dfs.c's descriptor lock (dfs_file_open() hides a descriptor while it
- * opens); one thread here. */
+/* dfs.c's locks: of the descriptors (dfs_file_open() hides one while it
+ * opens) and of the rest; one thread here. */
 void dfs_fd_lock(void) {}
 void dfs_fd_unlock(void) {}
+void dfs_lock(void) {}
+void dfs_unlock(void) {}
 static struct rt_object_information devices = {
     RT_Object_Class_Device, { &devices.object_list, &devices.object_list }, 0,
 };
@@ -273,6 +295,29 @@ struct dfs_filesystem *dfs_filesystem_lookup(const char *path)
 {
     return strncmp(path, "/dev", 4) == 0 ? &devfs : RT_NULL;
 }
+/* As dfs_fs.c, for file systems that stay mounted. fs_users: an operation gives
+ * back what it took. */
+static int fs_users;
+struct dfs_filesystem *dfs_filesystem_get(const char *path)
+{
+    struct dfs_filesystem *fs = dfs_filesystem_lookup(path);
+
+    if (fs)
+        __atomic_add_fetch(&fs_users, 1, __ATOMIC_SEQ_CST);
+    return fs;
+}
+rt_bool_t dfs_filesystem_hold(struct dfs_filesystem *fs, rt_uint32_t id)
+{
+    __atomic_add_fetch(&fs_users, 1, __ATOMIC_SEQ_CST);
+    return RT_TRUE;
+}
+void dfs_filesystem_put(struct dfs_filesystem *fs)
+{
+    RT_ASSERT(__atomic_fetch_sub(&fs_users, 1, __ATOMIC_SEQ_CST) > 0);
+}
+rt_bool_t dfs_filesystem_gone(struct dfs_filesystem *fs, rt_uint32_t id) { return fs->id != id; }
+rt_bool_t dfs_filesystem_has_submount(const char *path) { return RT_FALSE; }
+int test_fs_users(void) { return __atomic_load_n(&fs_users, __ATOMIC_SEQ_CST); }
 char *dfs_normalize_path(const char *directory, const char *filename) { return strdup(filename); }
 const char *dfs_subdir(const char *directory, const char *filename)
 {
@@ -292,14 +337,22 @@ CASES = r"""
 /* An MPP code: K_DEF_ERR(K_ID_VB, K_ERR_LEVEL_ERROR, K_ERR_NOMEM). */
 #define K_ERR_VB_NOMEM ((int)(0x80000000U | 0x20000000U | (6U << 16) | (2U << 13) | 12U))
 
+int test_fs_users(void);
+
 static unsigned failures;
 #define CHECK(cond) do { if (!(cond)) { failures++; \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
 /* A POSIX-speaking dfs_file_ops driver: open returns fops_result, and counts
  * how many opens it accepted. */
-static int fops_result, fops_opens;
-static int posix_open(struct dfs_fd *fd) { if (fops_result >= 0) fops_opens++; return fops_result; }
+static int fops_result, fops_opens, fops_calls;
+static int posix_open(struct dfs_fd *fd)
+{
+    fops_calls++;
+    if (fops_result >= 0)
+        fops_opens++;
+    return fops_result;
+}
 static int posix_close(struct dfs_fd *fd) { fops_opens--; return 0; }
 static const struct dfs_file_ops posix_fops = { .open = posix_open, .close = posix_close };
 
@@ -394,6 +447,36 @@ static void test_fops_cached_open(void)
     close_dev(second);
     close_dev(first);
     CHECK(fops_opens == 0);
+}
+
+/* A bus is a folder. */
+static void test_bus_folder(void)
+{
+    int result;
+    struct dfs_fd *fd;
+    struct stat st;
+
+    /* mkdir("/dev/shm"), then what dfs_mount() opens it with. */
+    fd = open_dev_flags("/dev/shm", O_DIRECTORY | O_CREAT, &result);
+    CHECK(fd && result == 0);
+    if (fd)
+        close_dev(fd);
+    fd = open_dev_flags("/dev/shm", O_RDONLY | O_DIRECTORY, &result);
+    CHECK(fd && result == 0 && fd->fnode->type == FT_DIRECTORY);
+    if (fd)
+        close_dev(fd);
+    CHECK(dfs_file_stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode));
+
+    /* Other devices are none, and their drivers are not asked. */
+    fops_result = 0;
+    fops_calls = 0;
+    CHECK(open_dev_flags("/dev/posix", O_RDONLY | O_DIRECTORY, &result) == RT_NULL && result == -ENOTDIR);
+    CHECK(fops_calls == 0);
+    CHECK(open_dev_flags("/dev/noopen", O_RDONLY | O_DIRECTORY, &result) == RT_NULL && result == -ENOTDIR);
+    CHECK(no_open_dev.ref_count == 0);
+    CHECK(open_dev_flags("/dev/none", O_RDONLY | O_DIRECTORY, &result) == RT_NULL && result == -ENODEV);
+
+    CHECK(dfs_file_unlink("/dev/shm") == 0 && rt_device_find("shm") == RT_NULL);
 }
 
 static void test_rt_device_open(void)
@@ -527,6 +610,101 @@ static void test_bt_hci(void)
     CHECK(hci.parent.ref_count == 0);
 }
 
+/* A disk of 9 sectors. The sanitizer sees every access past a buffer. */
+#define DISK_SECTORS 9
+#define DISK_BYTES (DISK_SECTORS * 512)
+static rt_uint8_t disk_data[DISK_BYTES];
+static int disk_fail_at = -1;
+static rt_size_t disk_read(rt_device_t dev, rt_off_t pos, void *buffer, rt_size_t size)
+{
+    CHECK(size > 0 && pos >= 0 && pos + size <= DISK_SECTORS);
+    if (disk_fail_at >= pos && disk_fail_at < (long)(pos + size))
+        return 0;
+    memcpy(buffer, disk_data + pos * 512, size * 512);
+    return size;
+}
+static rt_size_t disk_write(rt_device_t dev, rt_off_t pos, const void *buffer, rt_size_t size)
+{
+    CHECK(size > 0 && pos >= 0 && pos + size <= DISK_SECTORS);
+    if (disk_fail_at >= pos && disk_fail_at < (long)(pos + size))
+        return 0;
+    memcpy(disk_data + pos * 512, buffer, size * 512);
+    return size;
+}
+static rt_err_t disk_control(rt_device_t dev, int cmd, void *args)
+{
+    struct rt_device_blk_geometry *geometry = args;
+
+    if (cmd != RT_DEVICE_CTRL_BLK_GETGEOME)
+        return -RT_ERROR;
+    geometry->sector_count = DISK_SECTORS;
+    geometry->bytes_per_sector = geometry->block_size = 512;
+    return RT_EOK;
+}
+static const struct rt_device_ops disk_ops = { .read = disk_read, .write = disk_write, .control = disk_control };
+static struct rt_device disk_dev;
+
+static void test_block_device(void)
+{
+    static rt_uint8_t want[DISK_BYTES];
+    unsigned x = 1;
+    int result, i;
+    struct dfs_fd *fd;
+    rt_uint8_t *buf;
+
+    disk_dev.type = RT_Device_Class_Block;
+    disk_dev.ops = &disk_ops;
+    CHECK(rt_device_register(&disk_dev, "disk", RT_DEVICE_FLAG_RDWR) == RT_EOK);
+    for (i = 0; i < DISK_BYTES; i++)
+        disk_data[i] = want[i] = i * 7 + i / 512;
+    fd = open_dev("/dev/disk", &result);
+    CHECK(fd && result == 0);
+
+    for (i = 0; i < 20000; i++) {
+        size_t pos, count, expect;
+
+        x = x * 1103515245 + 12345;
+        pos = x / 65536 % (DISK_BYTES + 200);
+        x = x * 1103515245 + 12345;
+        count = x / 65536 % (i % 2 ? 1500 : 40);
+        if (i % 5 == 0) { pos = pos / 512 * 512; count = count / 512 * 512; }
+        expect = pos >= DISK_BYTES ? 0 : count < DISK_BYTES - pos ? count : DISK_BYTES - pos;
+        buf = malloc(count ? count : 1);
+        CHECK(dfs_file_lseek(fd, pos) == (int)pos);
+        if (i % 3 == 0) {
+            memset(buf, i, count);
+            result = dfs_file_write(fd, buf, count);
+            CHECK(result == (pos >= DISK_BYTES && count ? -ENOSPC : (int)expect));
+            memset(want + (expect ? pos : 0), i, expect);
+        } else {
+            result = dfs_file_read(fd, buf, count);
+            CHECK(result == (int)expect && (expect == 0 || memcmp(buf, want + pos, expect) == 0));
+        }
+        CHECK(fd->pos == (off_t)(pos + expect));
+        free(buf);
+        if (failures)
+            break;
+    }
+    CHECK(memcmp(want, disk_data, DISK_BYTES) == 0);
+
+    /* What was read before the bad sector counts, then comes the error. */
+    disk_fail_at = 3;
+    buf = malloc(2000);
+    CHECK(dfs_file_lseek(fd, 1500) == 1500);
+    CHECK(dfs_file_read(fd, buf, 200) == 36 && fd->pos == 1536);
+    CHECK(dfs_file_read(fd, buf, 200) == -EIO && dfs_file_write(fd, buf, 200) == -EIO && fd->pos == 1536);
+    disk_fail_at = -1;
+    free(buf);
+
+    /* A position past 2 GiB: the int that dfs_file_lseek() returns cannot
+     * hold it, fd->pos is the answer. */
+    dfs_file_lseek(fd, (off_t)3 << 30);
+    CHECK(fd->pos == (off_t)3 << 30);
+    CHECK(dfs_file_lseek(fd, -1) == -EINVAL && fd->pos == (off_t)3 << 30);
+    close_dev(fd);
+    CHECK(disk_dev.ref_count == 0);
+}
+
 int main(void)
 {
     dfs_fnode_mgr_init();
@@ -541,15 +719,20 @@ int main(void)
 
     test_fops_first_open();
     test_fops_cached_open();
+    test_bus_folder();
     test_rt_device_open();
     test_device_open_helper();
     test_bt_hci();
+    test_block_device();
+    CHECK(test_fs_users() == 0);
     if (failures) {
         fprintf(stderr, "%u check(s) failed\n", failures);
         return 1;
     }
     puts("PASS devfs open: fops POSIX errno on first and later opens, K_ERR_* as EIO");
+    puts("PASS devfs open: a bus opens as a folder (/dev/shm), other devices are ENOTDIR");
     puts("PASS devfs open: rt_device_open() codes translated, -RT_ENOSYS open op still opens");
+    puts("PASS devfs: a disk is read and written in bytes, at any position, up to its end");
     puts("PASS devfs_device_open(): standalone second open is EBUSY");
     puts("PASS bt_hci fops->open: RT_E* from rt_device_open() as errno, EINVAL for a bad mode");
     return 0;
@@ -560,7 +743,7 @@ int main(void)
 def main():
     with tempfile.TemporaryDirectory(prefix="k230-devfs-test-") as directory:
         build = Path(directory)
-        (build / "rtconfig.h").write_text(RTCONFIG)
+        (build / "rtconfig.h").write_text(RTCONFIG + "#define RT_USING_DEV_BUS\n#define RT_USING_HEAP\n")
         (build / "rtdef_values.h").write_text(rtdef_defines())
         (build / "stubs.h").write_text(STUBS)
         for name in ("rtthread.h", "rthw.h", "rtdbg.h", "ipc/ringbuffer.h"):
@@ -571,9 +754,9 @@ def main():
         (build / "dfs_posix.h").write_text('#include <dfs_file.h>\n')
         (build / "env.c").write_text(ENV)
         (build / "test.c").write_text(CASES)
-        sources = [RTT / "src/device.c", DFS / "src/dfs_file.c",
-                   DFS / "filesystems/devfs/devfs.c", DRIVERS / "bluetooth/bt_hci.c",
-                   build / "env.c", build / "test.c"]
+        sources = [RTT / "src/device.c", DFS / "src/dfs_file.c", DFS / "src/dfs_common.c",
+                   DFS / "filesystems/devfs/devfs.c", DRIVERS / "misc/rt_dev_bus.c",
+                   DRIVERS / "bluetooth/bt_hci.c", build / "env.c", build / "test.c"]
         cc = [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Werror",
               "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
               "-fsanitize=undefined,address", "-fno-sanitize-recover=all",

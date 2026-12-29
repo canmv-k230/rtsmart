@@ -20,6 +20,7 @@
 #include <rtthread.h>
 #include "ffconf.h"
 #include "ff.h"
+#include <limits.h>
 #include <string.h>
 #include <time.h>
 
@@ -28,8 +29,10 @@
 
 #include <dfs_fs.h>
 #include <dfs_file.h>
+#include <dfs_common.h>
 
 static rt_device_t disk[_VOLUMES] = {0};
+static struct rt_mutex disk_lock;
 
 /* FatFs deliberately forbids a second FIL beside a writer. Keep one FIL
  * per DFS inode instead; independent DFS positions are applied under this
@@ -40,16 +43,6 @@ struct elm_file
     FIL fil; /* first: existing helpers consume a FIL pointer */
     struct rt_mutex lock;
 };
-
-static void elm_lock(struct dfs_fd *file)
-{
-    rt_mutex_take(&((struct elm_file *)file->data)->lock, RT_WAITING_FOREVER);
-}
-
-static void elm_unlock(struct dfs_fd *file)
-{
-    rt_mutex_release(&((struct elm_file *)file->data)->lock);
-}
 
 static int elm_result_to_dfs(FRESULT result)
 {
@@ -108,283 +101,18 @@ static int elm_result_to_dfs(FRESULT result)
     }
 }
 
-/* results:
- *  -1, no space to install fatfs driver
- *  >= 0, there is an space to install fatfs driver
+/*
+ * File operations
  */
-static int get_disk(rt_device_t id)
+
+static void elm_lock(struct dfs_fd *file)
 {
-    int index;
-
-    for (index = 0; index < _VOLUMES; index++)
-    {
-        if (disk[index] == id)
-        {
-            return index;
-        }
-    }
-
-    return -1;
+    rt_mutex_take(&((struct elm_file *)file->data)->lock, RT_WAITING_FOREVER);
 }
 
-int dfs_elm_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
+static void elm_unlock(struct dfs_fd *file)
 {
-    FATFS *fat;
-    FRESULT result;
-    int index;
-    struct rt_device_blk_geometry geometry;
-    char logic_nbr[2] = {'0', ':'};
-
-    /* get an empty position */
-    index = get_disk(RT_NULL);
-    if (index == -1)
-    {
-        return -ENOENT;
-    }
-    logic_nbr[0] = '0' + index;
-
-    /* save device */
-    disk[index] = fs->dev_id;
-    /* check sector size */
-    if (rt_device_control(fs->dev_id, RT_DEVICE_CTRL_BLK_GETGEOME, &geometry) == RT_EOK)
-    {
-        if (geometry.bytes_per_sector > _MAX_SS)
-        {
-            rt_kprintf("The sector size of device is greater than the sector size of FAT.\n");
-            return -EINVAL;
-        }
-    }
-
-    fat = (FATFS *)rt_malloc(sizeof(FATFS));
-    if (fat == RT_NULL)
-    {
-        disk[index] = RT_NULL;
-        return -ENOMEM;
-    }
-
-    /* mount fatfs, always 0 logic driver */
-    result = f_mount(fat, (const TCHAR *)logic_nbr, 1);
-    if (result == FR_OK)
-    {
-        char drive[8];
-        DIR *dir;
-
-        rt_snprintf(drive, sizeof(drive), "%d:/", index);
-        dir = (DIR *)rt_malloc(sizeof(DIR));
-        if (dir == RT_NULL)
-        {
-            f_mount(RT_NULL, (const TCHAR *)logic_nbr, 1);
-            disk[index] = RT_NULL;
-            rt_free(fat);
-            return -ENOMEM;
-        }
-
-        /* open the root directory to test whether the fatfs is valid */
-        result = f_opendir(dir, drive);
-        if (result != FR_OK)
-        {
-            rt_free(dir);
-            goto __err;
-        }
-
-        result = f_closedir(dir);
-        if (result != FR_OK)
-        {
-#if _FS_REENTRANT
-            if (dir->obj.fs)
-            {
-                ff_forget_object(dir->obj.fs);
-            }
-#endif
-            rt_free(dir);
-            goto __err;
-        }
-
-        /* mount succeed! */
-        fs->data = fat;
-        rt_free(dir);
-        return 0;
-    }
-
-__err:
-    f_mount(RT_NULL, (const TCHAR *)logic_nbr, 1);
-    disk[index] = RT_NULL;
-    rt_free(fat);
-    return elm_result_to_dfs(result);
-}
-
-int dfs_elm_unmount(struct dfs_filesystem *fs)
-{
-    FATFS *fat;
-    FRESULT result;
-    int  index;
-    char logic_nbr[2] = {'0', ':'};
-
-    fat = (FATFS *)fs->data;
-
-    RT_ASSERT(fat != RT_NULL);
-
-    /* find the device index and then umount it */
-    index = get_disk(fs->dev_id);
-    if (index == -1) /* not found */
-    {
-        return -ENOENT;
-    }
-
-    logic_nbr[0] = '0' + index;
-#if _FS_REENTRANT
-    ff_prepare_unmount(fat);
-#endif
-    result = f_mount(RT_NULL, logic_nbr, (BYTE)1);
-    if (result != FR_OK)
-    {
-        return elm_result_to_dfs(result);
-    }
-
-    fs->data = RT_NULL;
-    disk[index] = RT_NULL;
-#if _FS_REENTRANT
-    if (ff_finish_unmount(fat))
-    {
-        rt_free(fat);
-    }
-#else
-    rt_free(fat);
-#endif
-
-    return RT_EOK;
-}
-
-int dfs_elm_mkfs(rt_device_t dev_id, const char *fs_name)
-{
-#define FSM_STATUS_INIT            0
-#define FSM_STATUS_USE_TEMP_DRIVER 1
-    FATFS *fat = RT_NULL;
-    BYTE *work;
-    int flag;
-    FRESULT result;
-    int index;
-    char logic_nbr[2] = {'0', ':'};
-
-    work = (BYTE *)rt_malloc(_MAX_SS);
-    if (RT_NULL == work)
-    {
-        return -ENOMEM;
-    }
-
-    if (dev_id == RT_NULL)
-    {
-        rt_free(work); /* release memory */
-        return -EINVAL;
-    }
-
-    /* if the device is already mounted, then just do mkfs to the drv,
-     * while if it is not mounted yet, then find an empty drive to do mkfs
-     */
-
-    flag = FSM_STATUS_INIT;
-    index = get_disk(dev_id);
-    if (index == -1)
-    {
-        /* not found the device id */
-        index = get_disk(RT_NULL);
-        if (index == -1)
-        {
-            /* no space to store an temp driver */
-            rt_kprintf("sorry, there is no space to do mkfs! \n");
-            rt_free(work); /* release memory */
-            return -ENOSPC;
-        }
-        else
-        {
-            fat = (FATFS *)rt_malloc(sizeof(FATFS));
-            if (fat == RT_NULL)
-            {
-                rt_free(work); /* release memory */
-                return -ENOMEM;
-            }
-
-            flag = FSM_STATUS_USE_TEMP_DRIVER;
-
-            disk[index] = dev_id;
-            /* try to open device */
-            rt_device_open(dev_id, RT_DEVICE_OFLAG_RDWR);
-
-            /* just fill the FatFs[vol] in ff.c, or mkfs will failded!
-             * consider this condition: you just umount the elm fat,
-             * then the space in FatFs[index] is released, and now do mkfs
-             * on the disk, you will get a failure. so we need f_mount here,
-             * just fill the FatFS[index] in elm fatfs to make mkfs work.
-             */
-            logic_nbr[0] = '0' + index;
-            f_mount(fat, logic_nbr, (BYTE)index);
-        }
-    }
-    else
-    {
-        logic_nbr[0] = '0' + index;
-    }
-
-    /* [IN] Logical drive number */
-    /* [IN] Format options */
-    /* [IN] Size of the allocation unit */
-    /* [-]  Working buffer */
-    /* [IN] Size of working buffer */
-    result = f_mkfs(logic_nbr, FM_EXFAT | FM_SFD, 0, work, _MAX_SS);
-    rt_free(work);
-    work = RT_NULL;
-
-    /* check flag status, we need clear the temp driver stored in disk[] */
-    if (flag == FSM_STATUS_USE_TEMP_DRIVER)
-    {
-        rt_free(fat);
-        f_mount(RT_NULL, logic_nbr, (BYTE)index);
-        disk[index] = RT_NULL;
-        /* close device */
-        rt_device_close(dev_id);
-    }
-
-    if (result != FR_OK)
-    {
-        rt_kprintf("format error\n");
-        return elm_result_to_dfs(result);
-    }
-
-    return RT_EOK;
-}
-
-int dfs_elm_statfs(struct dfs_filesystem *fs, struct statfs *buf)
-{
-    FATFS *f;
-    FRESULT res;
-    char driver[4];
-    DWORD fre_clust, fre_sect, tot_sect;
-
-    RT_ASSERT(fs != RT_NULL);
-    RT_ASSERT(buf != RT_NULL);
-
-    f = (FATFS *)fs->data;
-
-    rt_snprintf(driver, sizeof(driver), "%d:", f->drv);
-    res = f_getfree(driver, &fre_clust, &f);
-    if (res)
-    {
-        return elm_result_to_dfs(res);
-    }
-
-    /* Get total sectors and free sectors */
-    tot_sect = (f->n_fatent - 2) * f->csize;
-    fre_sect = fre_clust * f->csize;
-
-    buf->f_bfree = fre_sect;
-    buf->f_blocks = tot_sect;
-#if _MAX_SS != 512
-    buf->f_bsize = f->ssize;
-#else
-    buf->f_bsize = 512;
-#endif
-
-    return 0;
+    rt_mutex_release(&((struct elm_file *)file->data)->lock);
 }
 
 int dfs_elm_open(struct dfs_fd *file)
@@ -422,41 +150,40 @@ int dfs_elm_open(struct dfs_fd *file)
     {
         return -ENOENT;
     }
-    drivers_fn = (char *)rt_malloc(256);
+    drivers_fn = (char *)rt_malloc(rt_strlen(file->fnode->path) + 4);
     if (drivers_fn == RT_NULL)
     {
         return -ENOMEM;
     }
 
-    rt_snprintf(drivers_fn, 256, "%d:%s", vol, file->fnode->path);
+    rt_snprintf(drivers_fn, rt_strlen(file->fnode->path) + 4, "%d:%s", vol, file->fnode->path);
 #else
     drivers_fn = file->fnode->path;
 #endif
 
-    /* POSIX: a directory opens read-only without O_DIRECTORY too (this
-     * gave ENOENT), and is EISDIR for writing. */
     int as_dir = (file->flags & O_DIRECTORY) != 0 || !strcmp(file->fnode->path, "/");
-    if (!as_dir)
-    {
-        FILINFO fno;
 
-        if (f_stat(drivers_fn, &fno) == FR_OK && (fno.fattrib & AM_DIR))
-        {
-            if ((file->flags & O_ACCMODE) != O_RDONLY)
-            {
-#if _VOLUMES > 1
-                rt_free(drivers_fn);
-#endif
-                return -EISDIR;
-            }
-            as_dir = 1;
-        }
-    }
-
+open_dir:
     if (as_dir)
     {
         DIR *dir;
 
+        if ((file->flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) &&
+            !(file->flags & O_DIRECTORY))
+        {
+#if _VOLUMES > 1
+            rt_free(drivers_fn);
+#endif
+            return -EEXIST;
+        }
+        if ((file->flags & O_CREAT) && (file->flags & (O_EXCL | O_DIRECTORY)) &&
+            !strcmp(file->fnode->path, "/"))
+        {
+#if _VOLUMES > 1
+            rt_free(drivers_fn);
+#endif
+            return -EEXIST;
+        }
         if ((file->flags & O_ACCMODE) != O_RDONLY)
         {
 #if _VOLUMES > 1
@@ -580,6 +307,20 @@ int dfs_elm_open(struct dfs_fd *file)
         result = f_open(fd, drivers_fn, mode | FA_WRITE);
         if ((result == FR_DENIED || result == FR_WRITE_PROTECTED) && !(mode & FA_WRITE))
             result = f_open(fd, drivers_fn, mode);
+        /* POSIX: a directory opens read-only without O_DIRECTORY too, and is
+         * EISDIR for writing. f_open() refuses it one of these ways, so
+         * opening a file does not need to look it up twice. */
+        if (result == FR_NO_FILE || result == FR_DENIED || result == FR_EXIST)
+        {
+            FILINFO fno;
+
+            if (f_stat(drivers_fn, &fno) == FR_OK && (fno.fattrib & AM_DIR))
+            {
+                rt_free(fd);
+                as_dir = 1;
+                goto open_dir;
+            }
+        }
 #if _VOLUMES > 1
         rt_free(drivers_fn);
 #endif
@@ -622,10 +363,8 @@ int dfs_elm_open(struct dfs_fd *file)
 int dfs_elm_close(struct dfs_fd *file)
 {
     FRESULT result;
-#if _FS_REENTRANT
     FATFS *fat = RT_NULL;
     int reclaim = 0;
-#endif
 
     RT_ASSERT(file->fnode->ref_count > 0);
     result = FR_OK;
@@ -636,7 +375,6 @@ int dfs_elm_close(struct dfs_fd *file)
         dir = (DIR *)(file->data);
         RT_ASSERT(dir != RT_NULL);
 
-#if _FS_REENTRANT
         fat = dir->obj.fs;
         if (fat && fat->unmounting)
         {
@@ -644,18 +382,15 @@ int dfs_elm_close(struct dfs_fd *file)
             reclaim = ff_forget_object(fat);
         }
         else
-#endif
         {
             result = f_closedir(dir);
         }
 
-#if _FS_REENTRANT
         if (result != FR_OK && dir->obj.fs)
         {
             dir->obj.fs = RT_NULL;
             reclaim = ff_forget_object(fat);
         }
-#endif
         /* close is terminal even when flushing or media access failed */
         rt_free(dir);
         file->data = RT_NULL;
@@ -675,7 +410,6 @@ int dfs_elm_close(struct dfs_fd *file)
             return elm_result_to_dfs(result);
         }
 
-#if _FS_REENTRANT
         fat = fd->obj.fs;
         if (fat && fat->unmounting)
         {
@@ -683,18 +417,15 @@ int dfs_elm_close(struct dfs_fd *file)
             reclaim = ff_forget_object(fat);
         }
         else
-#endif
         {
             result = f_close(fd);
         }
 
-#if _FS_REENTRANT
         if (result != FR_OK && fd->obj.fs)
         {
             fd->obj.fs = RT_NULL;
             reclaim = ff_forget_object(fat);
         }
-#endif
         /* close is terminal even when flushing or media access failed */
         rt_mutex_detach(&((struct elm_file *)fd)->lock);
         rt_free(fd);
@@ -702,17 +433,54 @@ int dfs_elm_close(struct dfs_fd *file)
         file->fnode->data = RT_NULL;
     }
 
-#if _FS_REENTRANT
     if (reclaim)
     {
         rt_free(fat);
     }
-#endif
 
     /* FIL/DIR and its volume reference were consumed even if final
      * writeback failed, so DFS must not retry this close operation. */
     file->flags |= DFS_F_CLOSE_TERMINAL;
     return elm_result_to_dfs(result);
+}
+
+#define ELM_ZEROS_MAX   32768
+
+/* Makes the file @size long, with zeros: f_lseek() would leave what the disk
+ * held there. If that fails the file has its old size again. */
+static int elm_extend(FIL *fd, FSIZE_t size)
+{
+    FSIZE_t old_size = f_size(fd);
+    UINT room;
+    UINT length, written;
+    FRESULT result;
+    void *zeros;
+    int error;
+
+    if (fd->obj.fs && fd->obj.fs->fs_type != FS_EXFAT && size > 0xFFFFFFFFULL)
+        return -EFBIG;
+    room = (size - old_size < ELM_ZEROS_MAX) ? (UINT)(size - old_size) : ELM_ZEROS_MAX;
+
+    zeros = rt_calloc(1, room);
+    if (zeros == RT_NULL)
+        return -ENOMEM;
+
+    result = f_lseek(fd, old_size);
+    error = elm_result_to_dfs(result);
+    while (error == 0 && f_size(fd) < size)
+    {
+        length = (size - f_size(fd) < room) ? (UINT)(size - f_size(fd)) : room;
+        result = f_write(fd, zeros, length, &written);
+        error = elm_result_to_dfs(result);
+        if (error == 0 && written < length)
+            error = -ENOSPC;
+    }
+    rt_free(zeros);
+
+    if (error != 0 && f_lseek(fd, old_size) == FR_OK)
+        f_truncate(fd);
+
+    return error;
 }
 
 static int elm_ioctl_locked(struct dfs_fd *file, int cmd, void *args)
@@ -731,12 +499,15 @@ static int elm_ioctl_locked(struct dfs_fd *file, int cmd, void *args)
         {
             if ((file->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
             FIL *fd;
+            off_t req_len;
             FSIZE_t length;
             FRESULT result = FR_OK;
             fd = (FIL *)(file->data);
             RT_ASSERT(fd != RT_NULL);
 
-            length = *(off_t*)args;
+            req_len = *(off_t*)args;
+            if (req_len < 0) return -EINVAL;
+            length = (FSIZE_t)req_len;
             if (length <= fd->obj.objsize)
             {
                 result = f_lseek(fd, length);
@@ -744,8 +515,12 @@ static int elm_ioctl_locked(struct dfs_fd *file, int cmd, void *args)
             }
             else
             {
-                result = f_lseek(fd, length);
+                int extended = elm_extend(fd, length);
+
+                file->fnode->size = f_size(fd);
+                return extended;
             }
+            file->fnode->size = f_size(fd);
             /* Logical descriptor positions stay unchanged; the shared FIL
              * must keep its cluster cursor consistent with its fptr. */
             return elm_result_to_dfs(result);
@@ -831,6 +606,7 @@ int dfs_elm_read(struct dfs_fd *file, void *buf, size_t len)
     FIL *fd;
     FRESULT result;
     UINT byte_read;
+    off_t pos;
 
     if (file->fnode->type == FT_DIRECTORY)
     {
@@ -838,18 +614,30 @@ int dfs_elm_read(struct dfs_fd *file, void *buf, size_t len)
     }
 
     if ((file->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
+    if (len > (size_t)INT_MAX) len = (size_t)INT_MAX;
     fd = (FIL *)(file->data);
     RT_ASSERT(fd != RT_NULL);
 
     elm_lock(file);
-    if ((FSIZE_t)file->pos >= f_size(fd))
+    if (fd->obj.fs == RT_NULL)
+    {
+        elm_unlock(file);
+        return -EBADF;
+    }
+    /* lseek() does not take the lock: file->pos can change here, and f_lseek()
+     * to past the end would make the file longer. */
+    pos = __atomic_load_n(&file->pos, __ATOMIC_RELAXED);
+    if ((FSIZE_t)pos >= f_size(fd))
     {
         elm_unlock(file);
         return 0;
     }
-    result = f_lseek(fd, file->pos);
-    if (result == FR_OK) result = f_read(fd, buf, len, &byte_read);
-    file->pos = fd->fptr;
+    result = f_lseek(fd, pos);
+    if (result == FR_OK)
+    {
+        result = f_read(fd, buf, (UINT)len, &byte_read);
+        file->pos = fd->fptr;
+    }
     elm_unlock(file);
     if (result == FR_OK)
     {
@@ -864,6 +652,9 @@ int dfs_elm_write(struct dfs_fd *file, const void *buf, size_t len)
     FIL *fd;
     FRESULT result;
     UINT byte_write;
+    FSIZE_t old_size;
+    FSIZE_t target_pos;
+    int did_extend = 0;
 
     if (file->fnode->type == FT_DIRECTORY)
     {
@@ -871,14 +662,55 @@ int dfs_elm_write(struct dfs_fd *file, const void *buf, size_t len)
     }
 
     if ((file->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (len == 0) return 0;
+    if (len > (size_t)INT_MAX) len = (size_t)INT_MAX;
     fd = (FIL *)(file->data);
     RT_ASSERT(fd != RT_NULL);
 
     elm_lock(file);
-    result = f_lseek(fd, (file->flags & O_APPEND) ? f_size(fd) : (FSIZE_t)file->pos);
-    if (result == FR_OK) result = f_write(fd, buf, len, &byte_write);
-    /* update position and file size */
-    file->pos  = fd->fptr;
+    if (fd->obj.fs == RT_NULL)
+    {
+        elm_unlock(file);
+        return -EBADF;
+    }
+    old_size = f_size(fd);
+    target_pos = (file->flags & O_APPEND) ? old_size : (FSIZE_t)file->pos;
+    if (fd->obj.fs->fs_type != FS_EXFAT && target_pos >= 0xFFFFFFFFULL)
+    {
+        elm_unlock(file);
+        return -EFBIG;
+    }
+    if (!(file->flags & O_APPEND) && target_pos > old_size)
+    {
+        int extended = elm_extend(fd, target_pos);
+
+        if (extended < 0)
+        {
+            file->fnode->size = f_size(fd);
+            elm_unlock(file);
+            return extended;
+        }
+        did_extend = 1;
+    }
+    result = f_lseek(fd, (file->flags & O_APPEND) ? f_size(fd) : target_pos);
+    if (result == FR_OK)
+    {
+        result = f_write(fd, buf, (UINT)len, &byte_write);
+        if (did_extend && (result != FR_OK || byte_write == 0))
+        {
+            if (f_lseek(fd, old_size) == FR_OK)
+                f_truncate(fd);
+        }
+        else if (result == FR_OK && byte_write > 0)
+        {
+            file->pos = fd->fptr;
+        }
+    }
+    else if (did_extend)
+    {
+        if (f_lseek(fd, old_size) == FR_OK)
+            f_truncate(fd);
+    }
     file->fnode->size = f_size(fd);
     elm_unlock(file);
     if (result == FR_OK)
@@ -913,37 +745,28 @@ int dfs_elm_flush(struct dfs_fd *file)
 int dfs_elm_lseek(struct dfs_fd *file, off_t offset)
 {
     FRESULT result = FR_OK;
+
+    if (offset < 0)
+        return -EINVAL;
     if (file->fnode->type == FT_REGULAR)
     {
-        FIL *fd;
-
-        /* regular file type */
-        fd = (FIL *)(file->data);
-        RT_ASSERT(fd != RT_NULL);
-
-        elm_lock(file);
-        if ((file->flags & O_ACCMODE) == O_RDONLY && (FSIZE_t)offset > f_size(fd))
-        {
-            file->pos = offset;
-            result = FR_OK;
-        }
-        else
-        {
-            result = f_lseek(fd, offset);
-            if (result == FR_OK) file->pos = fd->fptr;
-        }
-        elm_unlock(file);
-        if (result == FR_OK) return 0;
+        /* Every read and write goes to file->pos itself. f_lseek() here would
+         * make a file longer that is only sought, not written. */
+        file->pos = offset;
+        return 0;
     }
     else if (file->fnode->type == FT_DIRECTORY)
     {
         /* which is a directory */
         DIR *dir = RT_NULL;
+        rt_uint64_t entry_idx = (rt_uint64_t)offset / sizeof(struct dirent);
 
+        if (entry_idx > INT_MAX)
+            return -EINVAL;
         dir = (DIR *)(file->data);
         RT_ASSERT(dir != RT_NULL);
 
-        result = f_seekdir(dir, offset / sizeof(struct dirent));
+        result = f_seekdir(dir, (int)entry_idx);
         if (result == FR_OK)
         {
             /* update file position */
@@ -954,7 +777,6 @@ int dfs_elm_lseek(struct dfs_fd *file, off_t offset)
 
     return elm_result_to_dfs(result);
 }
-
 
 int dfs_elm_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
 {
@@ -993,25 +815,13 @@ int dfs_elm_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
         fn = fno.fname;
 #endif
 
-        d->d_type = DT_UNKNOWN;
-        if (fno.fattrib & AM_DIR)
-        {
-            d->d_type = DT_DIR;
-        }
-        else
-        {
-            d->d_type = DT_REG;
-        }
-
+        dfs_dirent_fill(d, fn, (fno.fattrib & AM_DIR) ? DT_DIR : DT_REG);
 #if !defined(MTP_USE_FILE_STAT_OPERATION) && !defined(CONFIG_MTP_USE_FILE_STAT_OPERATION)
         d->fsize = fno.fsize;
         d->fdate = fno.fdate;
         d->ftime = fno.ftime;
         d->d_info_flags = DFS_DIRENT_INFO_METADATA_VALID;
 #endif
-        d->d_namlen = (rt_uint8_t)rt_strlen(fn);
-        d->d_reclen = (rt_uint16_t)sizeof(struct dirent);
-        rt_strncpy(d->d_name, fn, rt_strlen(fn) + 1);
 
         index++;
         if (index * sizeof(struct dirent) >= count)
@@ -1030,6 +840,359 @@ int dfs_elm_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
     return index * sizeof(struct dirent);
 }
 
+static const struct dfs_file_ops dfs_elm_fops =
+{
+    dfs_elm_open,
+    dfs_elm_close,
+    dfs_elm_ioctl,
+    dfs_elm_read,
+    dfs_elm_write,
+    dfs_elm_flush,
+    dfs_elm_lseek,
+    dfs_elm_getdents,
+    RT_NULL, /* poll interface */
+};
+
+/*
+ * File system operations
+ */
+
+/* results:
+ *  -1, no space to install fatfs driver
+ *  >= 0, there is an space to install fatfs driver
+ */
+static int get_disk(rt_device_t id)
+{
+    int index;
+
+    for (index = 0; index < _VOLUMES; index++)
+    {
+        if (disk[index] == id)
+        {
+            return index;
+        }
+    }
+
+    return -1;
+}
+
+int dfs_elm_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
+{
+    FATFS *fat;
+    FRESULT result;
+    int index;
+    struct rt_device_blk_geometry geometry;
+    char logic_nbr[3] = {'0', ':', '\0'};
+
+    /* An MTD device counts in erase blocks, larger than the sector buffers */
+    if (fs->dev_id->type != RT_Device_Class_Block)
+    {
+        return -EINVAL;
+    }
+
+    /* check sector size before claiming a volume slot */
+    if (rt_device_control(fs->dev_id, RT_DEVICE_CTRL_BLK_GETGEOME, &geometry) == RT_EOK)
+    {
+        if (geometry.bytes_per_sector > _MAX_SS)
+        {
+            rt_kprintf("The sector size of device is greater than the sector size of FAT.\n");
+            return -EINVAL;
+        }
+    }
+
+    fat = (FATFS *)rt_malloc(sizeof(FATFS));
+    if (fat == RT_NULL)
+    {
+        return -ENOMEM;
+    }
+
+    /* get an empty position */
+    rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+    index = get_disk(RT_NULL);
+    if (index == -1)
+    {
+        rt_mutex_release(&disk_lock);
+        rt_free(fat);
+        return -ENOSPC; /* -ENOENT means that there is no FAT file system */
+    }
+    disk[index] = fs->dev_id;
+    rt_mutex_release(&disk_lock);
+    logic_nbr[0] = '0' + index;
+
+    /* mount fatfs, always 0 logic driver */
+    result = f_mount(fat, (const TCHAR *)logic_nbr, 1);
+    if (result == FR_OK)
+    {
+        char drive[8];
+        DIR *dir;
+
+        rt_snprintf(drive, sizeof(drive), "%d:/", index);
+        dir = (DIR *)rt_malloc(sizeof(DIR));
+        if (dir == RT_NULL)
+        {
+            f_mount(RT_NULL, (const TCHAR *)logic_nbr, 1);
+            rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+            disk[index] = RT_NULL;
+            rt_mutex_release(&disk_lock);
+            rt_free(fat);
+            return -ENOMEM;
+        }
+
+        /* open the root directory to test whether the fatfs is valid */
+        result = f_opendir(dir, drive);
+        if (result != FR_OK)
+        {
+            rt_free(dir);
+            goto __err;
+        }
+
+        result = f_closedir(dir);
+        if (result != FR_OK)
+        {
+            if (dir->obj.fs)
+            {
+                ff_forget_object(dir->obj.fs);
+            }
+            rt_free(dir);
+            goto __err;
+        }
+
+        /* mount succeed! */
+        fs->data = fat;
+        rt_free(dir);
+        return 0;
+    }
+
+__err:
+    f_mount(RT_NULL, (const TCHAR *)logic_nbr, 1);
+    rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+    disk[index] = RT_NULL;
+    rt_mutex_release(&disk_lock);
+    rt_free(fat);
+    return elm_result_to_dfs(result);
+}
+
+int dfs_elm_unmount(struct dfs_filesystem *fs)
+{
+    FATFS *fat;
+    FRESULT result;
+    int  index;
+    char logic_nbr[3] = {'0', ':', '\0'};
+
+    fat = (FATFS *)fs->data;
+
+    RT_ASSERT(fat != RT_NULL);
+
+    /* find the device index and then umount it */
+    rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+    index = get_disk(fs->dev_id);
+    rt_mutex_release(&disk_lock);
+    if (index == -1) /* not found */
+    {
+        return -ENOENT;
+    }
+
+    logic_nbr[0] = '0' + index;
+    ff_prepare_unmount(fat);
+    result = f_mount(RT_NULL, logic_nbr, (BYTE)1);
+    if (result == FR_DISK_ERR)
+    {
+        /* It is unmounted. Do not fail, or a card that is gone could not be removed. */
+        rt_kprintf("unmount %s: the last changes could not be written\n", fs->path ? fs->path : "");
+    }
+    else if (result != FR_OK)
+    {
+        return elm_result_to_dfs(result);
+    }
+
+    fs->data = RT_NULL;
+    rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+    disk[index] = RT_NULL;
+    rt_mutex_release(&disk_lock);
+    /* Open files still use it: then the last close frees it. */
+    if (ff_finish_unmount(fat))
+    {
+        rt_free(fat);
+    }
+
+    return RT_EOK;
+}
+
+/* f_mkfs() writes the FAT and the root directory one work buffer at a time:
+ * with a single sector, formatting a large card took thousands of commands. */
+#define ELM_MKFS_WORK_SIZE (64 * 1024)
+
+/* type: "exfat", "fat32", or "fat" to choose between FAT12/16/32;
+ * au: cluster size in bytes, 0 to choose it from the volume size. */
+int dfs_elm_format(rt_device_t dev_id, const char *type, rt_uint32_t au)
+{
+#define FSM_STATUS_INIT            0
+#define FSM_STATUS_USE_TEMP_DRIVER 1
+    FATFS *fat = RT_NULL;
+    BYTE *work;
+    UINT work_size = ELM_MKFS_WORK_SIZE;
+    BYTE fmt;
+    int flag;
+    FRESULT result;
+    int index;
+    char logic_nbr[3] = {'0', ':', '\0'};
+
+    if (dev_id == RT_NULL || dev_id->type != RT_Device_Class_Block || type == RT_NULL)
+    {
+        return -EINVAL;
+    }
+    if (strcmp(type, "exfat") == 0)
+        fmt = FM_EXFAT;
+    else if (strcmp(type, "fat32") == 0)
+        fmt = FM_FAT32;
+    else if (strcmp(type, "fat") == 0)
+        fmt = FM_FAT | FM_FAT32;
+    else
+        return -EINVAL;
+
+    work = (BYTE *)rt_malloc(work_size);
+    if (RT_NULL == work)
+    {
+        work_size = _MAX_SS;
+        work = (BYTE *)rt_malloc(work_size);
+    }
+    if (RT_NULL == work)
+    {
+        return -ENOMEM;
+    }
+
+    /* if the device is already mounted, then just do mkfs to the drv,
+     * while if it is not mounted yet, then find an empty drive to do mkfs
+     */
+
+    flag = FSM_STATUS_INIT;
+    rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+    index = get_disk(dev_id);
+    if (index == -1)
+    {
+        /* not found the device id */
+        index = get_disk(RT_NULL);
+        if (index == -1)
+        {
+            rt_mutex_release(&disk_lock);
+            /* no space to store an temp driver */
+            rt_kprintf("sorry, there is no space to do mkfs! \n");
+            rt_free(work); /* release memory */
+            return -ENOSPC;
+        }
+        else
+        {
+            fat = (FATFS *)rt_malloc(sizeof(FATFS));
+            if (fat == RT_NULL)
+            {
+                rt_mutex_release(&disk_lock);
+                rt_free(work); /* release memory */
+                return -ENOMEM;
+            }
+
+            flag = FSM_STATUS_USE_TEMP_DRIVER;
+
+            disk[index] = dev_id;
+            rt_mutex_release(&disk_lock);
+            /* try to open device */
+            if (rt_device_open(dev_id, RT_DEVICE_OFLAG_RDWR) != RT_EOK)
+            {
+                rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+                disk[index] = RT_NULL;
+                rt_mutex_release(&disk_lock);
+                rt_free(fat);
+                rt_free(work);
+                return -EBUSY;
+            }
+
+            /* just fill the FatFs[vol] in ff.c, or mkfs will failded!
+             * consider this condition: you just umount the elm fat,
+             * then the space in FatFs[index] is released, and now do mkfs
+             * on the disk, you will get a failure. so we need f_mount here,
+             * just fill the FatFS[index] in elm fatfs to make mkfs work.
+             */
+            logic_nbr[0] = '0' + index;
+            f_mount(fat, logic_nbr, 0);
+        }
+    }
+    else
+    {
+        rt_mutex_release(&disk_lock);
+        logic_nbr[0] = '0' + index;
+    }
+
+    /* [IN] Logical drive number */
+    /* [IN] Format options */
+    /* [IN] Size of the allocation unit */
+    /* [-]  Working buffer */
+    /* [IN] Size of working buffer */
+    result = f_mkfs(logic_nbr, fmt | FM_SFD, au, work, work_size);
+    rt_free(work);
+    work = RT_NULL;
+
+    /* check flag status, we need clear the temp driver stored in disk[] */
+    if (flag == FSM_STATUS_USE_TEMP_DRIVER)
+    {
+        /* f_mount() still uses the old volume object */
+        f_mount(RT_NULL, logic_nbr, 0);
+        rt_free(fat);
+        rt_mutex_take(&disk_lock, RT_WAITING_FOREVER);
+        disk[index] = RT_NULL;
+        rt_mutex_release(&disk_lock);
+        /* close device */
+        rt_device_close(dev_id);
+    }
+
+    if (result != FR_OK)
+    {
+        rt_kprintf("format error\n");
+        return elm_result_to_dfs(result);
+    }
+
+    return RT_EOK;
+}
+
+int dfs_elm_mkfs(rt_device_t dev_id, const char *fs_name)
+{
+    (void)fs_name;
+
+    return dfs_elm_format(dev_id, "exfat", 0);
+}
+
+int dfs_elm_statfs(struct dfs_filesystem *fs, struct statfs *buf)
+{
+    FATFS *f;
+    FRESULT res;
+    char driver[4];
+    DWORD fre_clust, fre_sect, tot_sect;
+
+    RT_ASSERT(fs != RT_NULL);
+    RT_ASSERT(buf != RT_NULL);
+
+    f = (FATFS *)fs->data;
+
+    rt_snprintf(driver, sizeof(driver), "%d:", f->drv);
+    res = f_getfree(driver, &fre_clust, &f);
+    if (res)
+    {
+        return elm_result_to_dfs(res);
+    }
+
+    /* Get total sectors and free sectors */
+    tot_sect = (f->n_fatent - 2) * f->csize;
+    fre_sect = fre_clust * f->csize;
+
+    buf->f_bfree = fre_sect;
+    buf->f_blocks = tot_sect;
+#if _MAX_SS != 512
+    buf->f_bsize = f->ssize;
+#else
+    buf->f_bsize = 512;
+#endif
+
+    return 0;
+}
+
 int dfs_elm_unlink(struct dfs_filesystem *fs, const char *path)
 {
     FRESULT result;
@@ -1045,13 +1208,13 @@ int dfs_elm_unlink(struct dfs_filesystem *fs, const char *path)
     {
         return -ENOENT;
     }
-    drivers_fn = (char *)rt_malloc(256);
+    drivers_fn = (char *)rt_malloc(rt_strlen(path) + 4);
     if (drivers_fn == RT_NULL)
     {
         return -ENOMEM;
     }
 
-    rt_snprintf(drivers_fn, 256, "%d:%s", vol, path);
+    rt_snprintf(drivers_fn, rt_strlen(path) + 4, "%d:%s", vol, path);
 #else
     const char *drivers_fn;
     drivers_fn = path;
@@ -1077,45 +1240,6 @@ int dfs_elm_unlink(struct dfs_filesystem *fs, const char *path)
     return elm_result_to_dfs(result);
 }
 
-int dfs_elm_rename(struct dfs_filesystem *fs, const char *oldpath, const char *newpath)
-{
-    FRESULT result;
-
-#if _VOLUMES > 1
-    char *drivers_oldfn;
-    const char *drivers_newfn;
-    int vol;
-    extern int elm_get_vol(FATFS * fat);
-
-    /* add path for ELM FatFS driver support */
-    vol = elm_get_vol((FATFS *)fs->data);
-    if (vol < 0)
-    {
-        return -ENOENT;
-    }
-
-    drivers_oldfn = (char *)rt_malloc(256);
-    if (drivers_oldfn == RT_NULL)
-    {
-        return -ENOMEM;
-    }
-    drivers_newfn = newpath;
-
-    rt_snprintf(drivers_oldfn, 256, "%d:%s", vol, oldpath);
-#else
-    const char *drivers_oldfn, *drivers_newfn;
-
-    drivers_oldfn = oldpath;
-    drivers_newfn = newpath;
-#endif
-
-    result = f_rename(drivers_oldfn, drivers_newfn);
-#if _VOLUMES > 1
-    rt_free(drivers_oldfn);
-#endif
-    return elm_result_to_dfs(result);
-}
-
 int dfs_elm_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
 {
     FILINFO file_info;
@@ -1132,13 +1256,13 @@ int dfs_elm_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
     {
         return -ENOENT;
     }
-    drivers_fn = (char *)rt_malloc(256);
+    drivers_fn = (char *)rt_malloc(rt_strlen(path) + 4);
     if (drivers_fn == RT_NULL)
     {
         return -ENOMEM;
     }
 
-    rt_snprintf(drivers_fn, 256, "%d:%s", vol, path);
+    rt_snprintf(drivers_fn, rt_strlen(path) + 4, "%d:%s", vol, path);
 #else
     const char *drivers_fn;
     drivers_fn = path;
@@ -1151,21 +1275,11 @@ int dfs_elm_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
     if (result == FR_OK)
     {
         /* convert to dfs stat structure */
-        st->st_dev = 0;
-
-        st->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH |
-                      S_IWUSR | S_IWGRP | S_IWOTH;
-        if (file_info.fattrib & AM_DIR)
-        {
-            st->st_mode &= ~S_IFREG;
-            st->st_mode |= S_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;
-        }
+        dfs_stat_fill(st, (file_info.fattrib & AM_DIR) ? S_IFDIR : S_IFREG, file_info.fsize);
         if (file_info.fattrib & AM_RDO)
         {
             st->st_mode &= ~(S_IWUSR | S_IWGRP | S_IWOTH);
         }
-
-        st->st_size  = file_info.fsize;
 
         /* get st_mtime. */
         {
@@ -1202,23 +1316,102 @@ int dfs_elm_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
     return elm_result_to_dfs(result);
 }
 
-static const struct dfs_file_ops dfs_elm_fops =
+int dfs_elm_rename(struct dfs_filesystem *fs, const char *oldpath, const char *newpath)
 {
-    dfs_elm_open,
-    dfs_elm_close,
-    dfs_elm_ioctl,
-    dfs_elm_read,
-    dfs_elm_write,
-    dfs_elm_flush,
-    dfs_elm_lseek,
-    dfs_elm_getdents,
-    RT_NULL, /* poll interface */
-};
+    FRESULT result;
+
+#if _VOLUMES > 1
+    char *drivers_oldfn;
+    const char *drivers_newfn;
+    int vol;
+    extern int elm_get_vol(FATFS * fat);
+
+    /* add path for ELM FatFS driver support */
+    vol = elm_get_vol((FATFS *)fs->data);
+    if (vol < 0)
+    {
+        return -ENOENT;
+    }
+
+    drivers_oldfn = (char *)rt_malloc(rt_strlen(oldpath) + 4);
+    if (drivers_oldfn == RT_NULL)
+    {
+        return -ENOMEM;
+    }
+    drivers_newfn = newpath;
+
+    rt_snprintf(drivers_oldfn, rt_strlen(oldpath) + 4, "%d:%s", vol, oldpath);
+#else
+    const char *drivers_oldfn, *drivers_newfn;
+
+    drivers_oldfn = oldpath;
+    drivers_newfn = newpath;
+#endif
+
+    result = f_rename(drivers_oldfn, drivers_newfn);
+#if _VOLUMES > 1
+    rt_free(drivers_oldfn);
+#endif
+    return elm_result_to_dfs(result);
+}
+
+/* FatFs renames no open file: the FIL knows where its directory entry is. The
+ * file is closed meanwhile, and its lock keeps reads and writes waiting. */
+static int dfs_elm_rename_open(struct dfs_filesystem *fs, struct dfs_fnode *fnode,
+                               const char *newpath)
+{
+    struct elm_file *shared = fnode->data;
+    FIL *fd = &shared->fil;
+    char *name;
+    BYTE mode;
+    int result;
+    int error;
+    int retry;
+    int vol = 0;
+#if _VOLUMES > 1
+    extern int elm_get_vol(FATFS * fat);
+
+    vol = elm_get_vol((FATFS *)fs->data);
+    if (vol < 0)
+        return -ENOENT;
+#endif
+
+    rt_size_t old_len = rt_strlen(fnode->path);
+    rt_size_t new_len = rt_strlen(newpath);
+    rt_size_t name_sz = (old_len > new_len ? old_len : new_len) + 4;
+
+    name = rt_malloc(name_sz);
+    if (name == RT_NULL)
+        return -ENOMEM;
+
+    rt_mutex_take(&shared->lock, RT_WAITING_FOREVER);
+    mode = fd->flag & (FA_READ | FA_WRITE);
+    result = elm_result_to_dfs(f_close(fd));
+    if (result == 0)
+    {
+        result = dfs_elm_rename(fs, fnode->path, newpath);
+        rt_snprintf(name, name_sz, "%d:%s", vol, result == 0 ? newpath : fnode->path);
+        error = elm_result_to_dfs(f_open(fd, name, mode));
+        /* It needs a buffer for the long name: memory may be short for a moment. */
+        for (retry = 0; error == -ENOMEM && retry < 100; retry++)
+        {
+            rt_thread_mdelay(10);
+            error = elm_result_to_dfs(f_open(fd, name, mode));
+        }
+        /* Every use of the FIL fails then; what was written is stored. */
+        if (error < 0)
+            rt_kprintf("elm: %s cannot be used any more: %d\n", fnode->fullpath, error);
+    }
+    rt_mutex_release(&shared->lock);
+    rt_free(name);
+
+    return result;
+}
 
 const struct dfs_filesystem_ops dfs_elm =
 {
     "elm",
-    DFS_FS_FLAG_DEFAULT | DFS_FS_FLAG_LSEEK_POS,
+    DFS_FS_FLAG_DEFAULT | DFS_FS_FLAG_LSEEK_POS | DFS_FS_FLAG_OPEN_SIZE | DFS_FS_FLAG_KEEP_RDONLY,
     &dfs_elm_fops,
 
     dfs_elm_mount,
@@ -1229,10 +1422,12 @@ const struct dfs_filesystem_ops dfs_elm =
     dfs_elm_unlink,
     dfs_elm_stat,
     dfs_elm_rename,
+    dfs_elm_rename_open,
 };
 
 int elm_init(void)
 {
+    rt_mutex_init(&disk_lock, "elm_disk", RT_IPC_FLAG_PRIO);
     /* register fatfs file system */
     dfs_register(&dfs_elm);
 
@@ -1304,11 +1499,11 @@ DRESULT disk_ioctl(BYTE drv, BYTE ctrl, void *buff)
         rt_memset(&geometry, 0, sizeof(geometry));
         rt_device_control(device, RT_DEVICE_CTRL_BLK_GETGEOME, &geometry);
 
-        *(DWORD *)buff = geometry.sector_count;
-        if (geometry.sector_count == 0)
+        if (geometry.sector_count == 0 || geometry.sector_count > 0xFFFFFFFFULL)
         {
             return RES_ERROR;
         }
+        *(DWORD *)buff = (DWORD)geometry.sector_count;
     }
     else if (ctrl == GET_SECTOR_SIZE)
     {

@@ -13,6 +13,12 @@
 
 #if defined(RT_USING_MSH) && defined(RT_USING_DFS)
 #include <dfs_posix.h>
+#include <dfs_fs.h>
+#include <dfs_private.h>
+#ifdef RT_USING_DFS_ELMFAT
+#include <stdlib.h>
+#include <dfs_elm.h>
+#endif
 
 #ifdef DFS_USING_WORKDIR
 extern char working_directory[];
@@ -387,31 +393,185 @@ int cmd_mkdir(int argc, char **argv)
 }
 MSH_CMD_EXPORT_ALIAS(cmd_mkdir, mkdir, Create the DIRECTORY.);
 
+static int mkfs_usage(void)
+{
+    int i;
+
+    rt_kprintf("Usage: mkfs [-t type] [-c cluster_KB] device\n");
+    rt_kprintf("types:");
+#ifdef RT_USING_DFS_ELMFAT
+    rt_kprintf(" exfat fat32 fat");
+#endif
+    for (i = 0; i < DFS_FILESYSTEM_TYPES_MAX; i++)
+    {
+        const struct dfs_filesystem_ops *ops = filesystem_operation_table[i];
+
+        if (ops && ops->mkfs)
+            rt_kprintf(" %s", ops->name);
+    }
+    rt_kprintf("\n");
+#ifdef RT_USING_DFS_ELMFAT
+    rt_kprintf("-c is for exfat, fat32 and fat; the default type is elm, which formats as exfat\n");
+#endif
+
+    return -RT_EINVAL;
+}
+
+/* A whole disk, sd0, is in use when it or any of its partitions is mounted or open. */
+static rt_bool_t mkfs_in_use(rt_device_t dev, const char *device)
+{
+    const char *path = dfs_filesystem_get_mounted_path(dev);
+    char part[RT_NAME_MAX + 1];
+    struct dfs_partition pinfo;
+    int i;
+
+    if (path)
+    {
+        rt_kprintf("%s is mounted, 'unmount %s' first\n", device, path);
+        return RT_TRUE;
+    }
+    if (dfs_filesystem_device_busy(dev) || dev->ref_count != 0)
+    {
+        rt_kprintf("%s is in use\n", device);
+        return RT_TRUE;
+    }
+    if (dev->type == RT_Device_Class_Block)
+    {
+        rt_memset(&pinfo, 0, sizeof(pinfo));
+        if (rt_device_control(dev, RT_DEVICE_CTRL_BLK_PARTITION, &pinfo) == RT_EOK &&
+            (pinfo.offset != 0 || pinfo.size != 0))
+        {
+            /* Formatting a partition: check the parent whole disk too. */
+            rt_size_t len = rt_strlen(device);
+
+            while (len > 0 && device[len - 1] >= '0' && device[len - 1] <= '9')
+                len--;
+            if (len > 0 && len < sizeof(part) - 1)
+            {
+                rt_device_t parent;
+
+                /* sd00 -> sd0 (keep one disk-number digit if stripping all went too far) */
+                if (len + 1 < rt_strlen(device))
+                    len++;
+                rt_memcpy(part, device, len);
+                part[len] = '\0';
+                parent = rt_device_find(part);
+                if (parent && parent != dev)
+                {
+                    if ((path = dfs_filesystem_get_mounted_path(parent)) != RT_NULL)
+                    {
+                        rt_kprintf("%s is mounted, 'unmount %s' first\n", part, path);
+                        return RT_TRUE;
+                    }
+                    if (dfs_filesystem_device_busy(parent))
+                    {
+                        rt_kprintf("%s is in use\n", part);
+                        return RT_TRUE;
+                    }
+                }
+            }
+        }
+        else
+        {
+            /* Whole disk: check registered partitions sdX0..sdX15. */
+            for (i = 0; i < 16; i++)
+            {
+                rt_device_t sub;
+
+                rt_snprintf(part, sizeof(part), "%s%d", device, i);
+                sub = rt_device_find(part);
+                if (!sub)
+                    continue;
+                if ((path = dfs_filesystem_get_mounted_path(sub)) != RT_NULL)
+                {
+                    rt_kprintf("%s is mounted, 'unmount %s' first\n", part, path);
+                    return RT_TRUE;
+                }
+                if (dfs_filesystem_device_busy(sub) || sub->ref_count != 0)
+                {
+                    rt_kprintf("%s is in use\n", part);
+                    return RT_TRUE;
+                }
+                rt_kprintf("%s has partition %s, format %s or remove partitions with fdisk first\n",
+                           device, part, part);
+                return RT_TRUE;
+            }
+        }
+    }
+
+    return RT_FALSE;
+}
+
+/* Any registered file system that can format a device; "exfat", "fat32" and
+ * "fat" select what elm writes. */
 int cmd_mkfs(int argc, char **argv)
 {
-    int result = 0;
-    char *type = "elm"; /* use the default file system type as 'fatfs' */
+    int result;
+    const char *type = "elm"; /* use the default file system type as 'fatfs' */
+    const char *device = RT_NULL;
+    const char *cluster = RT_NULL;
+    rt_device_t dev;
+    int i;
 
-    if (argc == 2 && argv[1][0] && argv[1][0] != '-')
+    for (i = 1; i < argc; i++)
     {
-        result = dfs_mkfs(type, argv[1]);
+        if (strcmp(argv[i], "-t") == 0 && i + 1 < argc && argv[i + 1][0] && argv[i + 1][0] != '-')
+            type = argv[++i];
+        else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
+            cluster = argv[++i];
+        else if (!device && argv[i][0] && argv[i][0] != '-')
+            device = argv[i];
+        else
+            return mkfs_usage();
     }
-    else if (argc == 4 && strcmp(argv[1], "-t") == 0 &&
-             argv[2][0] && argv[2][0] != '-' && argv[3][0] && argv[3][0] != '-')
+    if (!device)
+        return mkfs_usage();
+
+    dev = rt_device_find(device);
+    if (!dev)
     {
-        type = argv[2];
-        result = dfs_mkfs(type, argv[3]);
+        rt_kprintf("no device '%s'\n", device);
+        return -RT_EINVAL;
+    }
+    if (mkfs_in_use(dev, device))
+        return -RT_EBUSY;
+
+#ifdef RT_USING_DFS_ELMFAT
+    if (strcmp(type, "elm") == 0)
+        type = "exfat";
+    if (strcmp(type, "exfat") == 0 || strcmp(type, "fat32") == 0 || strcmp(type, "fat") == 0)
+    {
+        rt_uint32_t kb = 0;
+
+        if (cluster)
+        {
+            char *end;
+            unsigned long val;
+
+            if (cluster[0] < '0' || cluster[0] > '9')
+                return mkfs_usage();
+            val = strtoul(cluster, &end, 10);
+            if (*end || val == 0 || val > 16 * 1024 || (val & (val - 1)))
+                return mkfs_usage();
+            kb = (rt_uint32_t)val;
+        }
+        if (dev->type != RT_Device_Class_Block)
+        {
+            rt_kprintf("%s is not a block device\n", device);
+            return -RT_EINVAL;
+        }
+        result = dfs_elm_format(dev, type, kb * 1024);
     }
     else
+#endif
     {
-        rt_kprintf("Usage: mkfs [-t type] device\n");
-        return -RT_EINVAL;
+        if (cluster)
+            return mkfs_usage();
+        result = dfs_mkfs(type, device);
     }
 
     if (result != RT_EOK)
-    {
         rt_kprintf("mkfs failed, result=%d\n", result);
-    }
 
     return result;
 }

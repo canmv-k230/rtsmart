@@ -58,10 +58,16 @@ rt_device_t rt_device_bus_create(char *name, int attach_size)
     rt_err_t result = RT_EOK;
     rt_device_t dev = rt_device_create(RT_Device_Class_Bus, 0);
 
+    if (dev == RT_NULL)
+    {
+        return RT_NULL;
+    }
     result = rt_device_register(dev, name, RT_DEVICE_FLAG_RDWR | RT_DEVICE_FLAG_REMOVABLE);
     if (result < 0)
     {
         rt_kprintf("dev bus [%s] register failed!, ret=%d\n", name, result);
+        /* not an object yet, so not rt_device_destroy() */
+        rt_free(dev);
         return RT_NULL;
     }
 #if defined(RT_USING_POSIX)

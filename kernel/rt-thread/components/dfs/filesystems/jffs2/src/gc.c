@@ -600,11 +600,16 @@ static int jffs2_garbage_collect_pristine(struct jffs2_sb_info *c,
 		printk(KERN_NOTICE "Write of %d bytes at 0x%08x failed. returned %d, retlen %zd\n",
                        rawlen, phys_ofs, ret, retlen);
 		if (retlen) {
-                        /* Doesn't belong to any inode */
-			nraw->next_in_ino = NULL;
-
-			nraw->flash_offset |= REF_OBSOLETE;
+			/* Not obsolete yet: a node that did reach the flash must be
+			   marked there too, else a remount finds it again. If that
+			   fails, it stays in the list of the inode, where
+			   jffs2_garbage_collect_deletion_dirent() looks for it */
+			nraw->flash_offset |= REF_NORMAL;
 			jffs2_add_physical_node_ref(c, nraw);
+			spin_lock(&c->erase_completion_lock);
+			nraw->next_in_ino = ic->nodes;
+			ic->nodes = nraw;
+			spin_unlock(&c->erase_completion_lock);
 			jffs2_mark_node_obsolete(c, nraw);
 		} else {
 			printk(KERN_NOTICE "Not marking the space at 0x%08x as dirty because the flash driver returned retlen zero\n", nraw->flash_offset);
@@ -798,12 +803,14 @@ static int jffs2_garbage_collect_deletion_dirent(struct jffs2_sb_info *c, struct
 	struct jffs2_full_dirent **fdp = &f->dents;
 	int found = 0;
 
-	/* On a medium where we can't actually mark nodes obsolete
-	   pernamently, such as NAND flash, we need to work out
-	   whether this deletion dirent is still needed to actively
-	   delete a 'real' dirent with the same name that's still
-	   somewhere else on the flash. */
-	if (!jffs2_can_mark_obsolete(c)) {
+	/* We need to work out whether this deletion dirent is still
+	   needed to actively delete a 'real' dirent with the same name
+	   that's still somewhere else on the flash. That is not only so
+	   where we can't actually mark nodes obsolete permanently, such
+	   as NAND flash. The mark of the real dirent is also missing if
+	   the power went before it was written, or if that failed. A
+	   node with a mark is not in the list of the inode. */
+	{
 		struct jffs2_raw_dirent *rd;
 		struct jffs2_raw_node_ref *raw;
 		int ret;
@@ -999,7 +1006,13 @@ static int jffs2_garbage_collect_hole(struct jffs2_sb_info *c, struct jffs2_eras
 		return PTR_ERR(new_fn);
 	}
 	if (je32_to_cpu(ri.version) == f->highest_version) {
-		jffs2_add_full_dnode_to_inode(c, f, new_fn);
+		ret = jffs2_add_full_dnode_to_inode(c, f, new_fn);
+		if (ret) {
+			/* The old node stays in use. */
+			jffs2_mark_node_obsolete(c, new_fn->raw);
+			jffs2_free_full_dnode(new_fn);
+			return ret;
+		}
 		if (f->metadata) {
 			jffs2_mark_node_obsolete(c, f->metadata->raw);
 			jffs2_free_full_dnode(f->metadata);
@@ -1257,6 +1270,12 @@ static int jffs2_garbage_collect_dnode(struct jffs2_sb_info *c, struct jffs2_era
 			break;
 		}
 		ret = jffs2_add_full_dnode_to_inode(c, f, new_fn);
+		if (ret) {
+			/* The old node stays in use. */
+			jffs2_mark_node_obsolete(c, new_fn->raw);
+			jffs2_free_full_dnode(new_fn);
+			break;
+		}
 		offset += datalen;
 		if (f->metadata) {
 			jffs2_mark_node_obsolete(c, f->metadata->raw);

@@ -67,15 +67,10 @@ int dfs_register(const struct dfs_filesystem_ops *ops)
     return ret;
 }
 
-/**
- * this function will return the file system mounted on specified path.
- *
- * @param path the specified path string.
- *
- * @return the found file system or NULL if no file system mounted on
- * specified path
- */
-struct dfs_filesystem *dfs_filesystem_lookup(const char *path)
+static rt_uint32_t mount_id; /* of the last mount */
+
+/* Caller holds the lock of the table. */
+static struct dfs_filesystem *dfs_filesystem_find_locked(const char *path)
 {
     struct dfs_filesystem *iter;
     struct dfs_filesystem *fs = NULL;
@@ -83,16 +78,11 @@ struct dfs_filesystem *dfs_filesystem_lookup(const char *path)
 
     prefixlen = 0;
 
-    RT_ASSERT(path);
-
-    /* lock filesystem */
-    dfs_lock();
-
     /* lookup it in the filesystem table */
     for (iter = &filesystem_table[0];
             iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
     {
-        if ((iter->path == NULL) || (iter->ops == NULL) || iter->mounting)
+        if ((iter->path == NULL) || (iter->ops == NULL) || iter->mounting || iter->unmounting)
             continue;
 
         fspath = strlen(iter->path);
@@ -108,9 +98,75 @@ struct dfs_filesystem *dfs_filesystem_lookup(const char *path)
         prefixlen = fspath;
     }
 
+    return fs;
+}
+
+/**
+ * this function will return the file system mounted on specified path.
+ *
+ * @param path the specified path string.
+ *
+ * @return the found file system or NULL if no file system mounted on
+ * specified path
+ */
+struct dfs_filesystem *dfs_filesystem_lookup(const char *path)
+{
+    struct dfs_filesystem *fs;
+
+    RT_ASSERT(path);
+
+    dfs_lock();
+    fs = dfs_filesystem_find_locked(path);
     dfs_unlock();
 
     return fs;
+}
+
+struct dfs_filesystem *dfs_filesystem_get(const char *path)
+{
+    struct dfs_filesystem *fs;
+
+    RT_ASSERT(path);
+
+    dfs_lock();
+    fs = dfs_filesystem_find_locked(path);
+    if (fs != NULL)
+        fs->users++;
+    dfs_unlock();
+
+    return fs;
+}
+
+rt_bool_t dfs_filesystem_hold(struct dfs_filesystem *fs, rt_uint32_t id)
+{
+    rt_bool_t held;
+
+    dfs_lock();
+    held = fs->id == id && !fs->unmounting;
+    if (held)
+        fs->users++;
+    dfs_unlock();
+
+    return held;
+}
+
+rt_bool_t dfs_filesystem_gone(struct dfs_filesystem *fs, rt_uint32_t id)
+{
+    rt_bool_t gone;
+
+    dfs_lock();
+    gone = fs->id != id;
+    dfs_unlock();
+
+    return gone;
+}
+
+void dfs_filesystem_put(struct dfs_filesystem *fs)
+{
+    dfs_lock();
+    RT_ASSERT(fs->users > 0);
+    fs->users--;
+    dfs_unlock();
 }
 
 /**
@@ -130,7 +186,7 @@ const char *dfs_filesystem_get_mounted_path(struct rt_device *device)
             iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
     {
         /* find the mounted device */
-        if (iter->ops == NULL || iter->mounting) continue;
+        if (iter->ops == NULL || iter->mounting || iter->unmounting) continue;
         else if (iter->dev_id == device)
         {
             path = iter->path;
@@ -142,6 +198,64 @@ const char *dfs_filesystem_get_mounted_path(struct rt_device *device)
     dfs_unlock();
 
     return path;
+}
+
+rt_bool_t dfs_filesystem_device_busy(struct rt_device *device)
+{
+    struct dfs_filesystem *iter;
+    rt_bool_t busy = RT_FALSE;
+
+    if (device == RT_NULL)
+        return RT_FALSE;
+
+    dfs_lock();
+    for (iter = &filesystem_table[0];
+            iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
+    {
+        if (iter->ops != NULL && iter->dev_id == device)
+        {
+            busy = RT_TRUE;
+            break;
+        }
+    }
+    dfs_unlock();
+
+    return busy;
+}
+
+rt_bool_t dfs_filesystem_has_submount(const char *path)
+{
+    struct dfs_filesystem *iter;
+    size_t len;
+    rt_bool_t found = RT_FALSE;
+
+    if (path == NULL)
+        return RT_FALSE;
+    len = strlen(path);
+
+    dfs_lock();
+    for (iter = &filesystem_table[0];
+            iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
+    {
+        if (iter->ops == NULL || iter->path == NULL)
+            continue;
+        if (len == 1 && path[0] == '/')
+        {
+            if (iter->path[0] == '/' && iter->path[1] != '\0')
+            {
+                found = RT_TRUE;
+                break;
+            }
+        }
+        else if (strncmp(iter->path, path, len) == 0 && iter->path[len] == '/')
+        {
+            found = RT_TRUE;
+            break;
+        }
+    }
+    dfs_unlock();
+
+    return found;
 }
 
 /**
@@ -180,11 +294,11 @@ int dfs_filesystem_get_partition(struct dfs_partition *part,
     /* set partition information
      *    size is the number of 512-Byte */
     part->type = type;
-    part->offset = *(dpt + 8) | *(dpt + 9) << 8 | *(dpt + 10) << 16 | *(dpt + 11) << 24;
-    part->size = *(dpt + 12) | *(dpt + 13) << 8 | *(dpt + 14) << 16 | *(dpt + 15) << 24;
+    part->offset = *(dpt + 8) | *(dpt + 9) << 8 | *(dpt + 10) << 16 | (rt_uint32_t)*(dpt + 11) << 24;
+    part->size = *(dpt + 12) | *(dpt + 13) << 8 | *(dpt + 14) << 16 | (rt_uint32_t)*(dpt + 15) << 24;
 
-    rt_kprintf("found part[%d], begin: %d, size: ",
-               pindex, part->offset * 512);
+    rt_kprintf("found part[%d], begin: %llu, size: ",
+               pindex, (unsigned long long)part->offset * 512);
     if ((part->size >> 11) == 0)
         rt_kprintf("%d%s", part->size >> 1, "KB\n"); /* KB */
     else
@@ -222,6 +336,7 @@ int dfs_mount(const char   *device_name,
     struct dfs_filesystem *fs = NULL;
     char *fullpath = NULL;
     rt_device_t dev_id;
+    int ret;
 
     /* open specific device */
     if (device_name == NULL)
@@ -314,6 +429,9 @@ int dfs_mount(const char   *device_name,
     fs->ops    = *ops;
     fs->dev_id = dev_id;
     fs->mounting = RT_TRUE;
+    if (++mount_id == 0)
+        mount_id = 1;
+    fs->id = mount_id;
     /* For UFS, record the real filesystem name */
     fs->data = (void *) filesystemtype;
 
@@ -329,13 +447,15 @@ int dfs_mount(const char   *device_name,
             /* The underlying device has error, clear the entry. */
             dfs_lock();
             memset(fs, 0, sizeof(struct dfs_filesystem));
+            rt_set_errno(-EIO);
 
             goto err1;
         }
     }
 
     /* call mount of this filesystem */
-    if ((*ops)->mount(fs, rwflag, data) < 0)
+    ret = (*ops)->mount(fs, rwflag, data);
+    if (ret < 0)
     {
         /* close device */
         if (dev_id != NULL)
@@ -345,6 +465,8 @@ int dfs_mount(const char   *device_name,
         dfs_lock();
         /* clear filesystem table entry */
         memset(fs, 0, sizeof(struct dfs_filesystem));
+        /* tells a device without this file system from one that cannot be read */
+        rt_set_errno(ret);
 
         goto err1;
     }
@@ -361,46 +483,26 @@ err1:
     return -1;
 }
 
-/**
- * this function will unmount a file system on specified path.
- *
- * @param specialfile the specified path which mounted a file system.
- *
- * @return 0 on successful or -1 on failed.
- */
-int dfs_unmount(const char *specialfile)
+/* Caller holds the lock of the table, and fs is not being unmounted yet. */
+static int dfs_unmount_locked(struct dfs_filesystem *fs)
 {
-    char *fullpath;
-    struct dfs_filesystem *iter;
-    struct dfs_filesystem *fs = NULL;
-
-    fullpath = dfs_normalize_path(NULL, specialfile);
-    if (fullpath == NULL)
-    {
-        rt_set_errno(-ENOTDIR);
-
+    if (fs->ops->unmount == NULL)
         return -1;
+
+    /* A card can be pulled at any time. Operations in progress use fs without
+     * the lock, so wait for them. No new ones start. */
+    fs->unmounting = RT_TRUE;
+    while (fs->users != 0)
+    {
+        dfs_unlock();
+        rt_thread_mdelay(1);
+        dfs_lock();
     }
 
-    /* lock filesystem */
-    dfs_lock();
-
-    for (iter = &filesystem_table[0];
-            iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
+    if (fs->ops->unmount(fs) < 0)
     {
-        /* check if the PATH is mounted */
-        if (!iter->mounting && (iter->path != NULL) && (strcmp(iter->path, fullpath) == 0))
-        {
-            fs = iter;
-            break;
-        }
-    }
-
-    if (fs == NULL ||
-        fs->ops->unmount == NULL ||
-        fs->ops->unmount(fs) < 0)
-    {
-        goto err1;
+        fs->unmounting = RT_FALSE;
+        return -1;
     }
 
     /* close device, but do not check the status of device */
@@ -412,6 +514,59 @@ int dfs_unmount(const char *specialfile)
 
     /* clear this filesystem table entry */
     memset(fs, 0, sizeof(struct dfs_filesystem));
+
+    return 0;
+}
+
+/**
+ * this function will unmount a file system on specified path.
+ *
+ * @param specialfile the specified path which mounted a file system.
+ *
+ * @return 0 on successful or -1 on failed.
+ */
+int dfs_unmount(const char *specialfile)
+{
+    char *fullpath;
+    struct dfs_filesystem *iter;
+    struct dfs_filesystem *fs;
+
+    fullpath = dfs_normalize_path(NULL, specialfile);
+    if (fullpath == NULL)
+    {
+        rt_set_errno(-ENOTDIR);
+
+        return -1;
+    }
+
+retry:
+    fs = NULL;
+    /* lock filesystem */
+    dfs_lock();
+
+    for (iter = &filesystem_table[0];
+            iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
+    {
+        /* check if the PATH is mounted (or mounting) */
+        if ((iter->path != NULL) && (strcmp(iter->path, fullpath) == 0))
+        {
+            fs = iter;
+            break;
+        }
+    }
+
+    if (fs != NULL && (fs->mounting || fs->unmounting))
+    {
+        /* Another thread is mounting or unmounting it, wait for the result */
+        dfs_unlock();
+        rt_thread_mdelay(1);
+        goto retry;
+    }
+
+    if (fs == NULL || dfs_unmount_locked(fs) < 0)
+    {
+        goto err1;
+    }
 
     dfs_unlock();
     rt_free(fullpath);
@@ -491,12 +646,18 @@ int dfs_mkfs(const char *fs_name, const char *device_name)
 int dfs_statfs(const char *path, struct statfs *buffer)
 {
     struct dfs_filesystem *fs;
+    int result;
 
-    fs = dfs_filesystem_lookup(path);
+    fs = dfs_filesystem_get(path);
     if (fs != NULL)
     {
         if (fs->ops->statfs != NULL)
-            return fs->ops->statfs(fs, buffer);
+        {
+            result = fs->ops->statfs(fs, buffer);
+            dfs_filesystem_put(fs);
+            return result;
+        }
+        dfs_filesystem_put(fs);
     }
 
     rt_set_errno(-ENOSYS);
@@ -565,42 +726,42 @@ int dfs_mount_device(rt_device_t dev)
   rt_kprintf("can't find device:%s to be mounted.\n", dev->parent.name);
   return -RT_ERROR;
 }
+#endif /* RT_USING_DFS_MNTTABLE */
 
+/* As dfs_unmount(), by device: its path may be freed at any time by a dfs_unmount() elsewhere. */
 int dfs_unmount_device(rt_device_t dev)
 {
     struct dfs_filesystem *iter;
-    struct dfs_filesystem *fs = NULL;
+    struct dfs_filesystem *fs;
 
+retry:
+    fs = NULL;
     /* lock filesystem */
     dfs_lock();
 
     for (iter = &filesystem_table[0];
             iter < &filesystem_table[DFS_FILESYSTEMS_MAX]; iter++)
     {
-        /* check if the PATH is mounted */
-        if (!iter->mounting && dev != RT_NULL && iter->dev_id == dev)
+        /* check if the device is mounted (or mounting) */
+        if (dev != RT_NULL && iter->dev_id == dev)
         {
             fs = iter;
             break;
         }
     }
 
-    if (fs == NULL ||
-        fs->ops->unmount == NULL ||
-        fs->ops->unmount(fs) < 0)
+    if (fs != NULL && (fs->mounting || fs->unmounting))
+    {
+        /* Another thread is mounting or unmounting it, wait for the result */
+        dfs_unlock();
+        rt_thread_mdelay(1);
+        goto retry;
+    }
+
+    if (fs == NULL || dfs_unmount_locked(fs) < 0)
     {
         goto err1;
     }
-
-    /* close device, but do not check the status of device */
-    if (fs->dev_id != NULL)
-        rt_device_close(fs->dev_id);
-
-    if (fs->path != NULL)
-        rt_free(fs->path);
-
-    /* clear this filesystem table entry */
-    memset(fs, 0, sizeof(struct dfs_filesystem));
 
     dfs_unlock();
 
@@ -611,8 +772,6 @@ err1:
 
     return -1;
 }
-
-#endif
 
 #ifdef RT_USING_FINSH
 #include <finsh.h>

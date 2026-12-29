@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include "nodelist.h"
 #include <rtdevice.h>
+#include <dfs_cache.h>
 
 int jffs2_flash_read(struct jffs2_sb_info * c, cyg_uint32 offset,
 		const size_t size,
@@ -41,7 +42,12 @@ int jffs2_flash_write(struct jffs2_sb_info * c,
 
 	len = rt_mtd_nor_write(RT_MTD_NOR_DEVICE(sb->s_dev), offset, buffer, size);
 	if (len != size)
+	{
+		/* The flash may hold some of it all the same. Report the space as
+		 * used, else JFFS2 writes the next node over it. */
+		* return_size = size;
 		return -EIO;
+	}
 
 	* return_size = len;
 	return ENOERR;
@@ -53,6 +59,8 @@ int jffs2_flash_erase(struct jffs2_sb_info * c,
 	rt_err_t result;
 	struct super_block *sb = OFNI_BS_2SFFJ(c);
 
+	if (c->read_cache)
+		dfs_cache_drop(c->read_cache, jeb->offset, c->sector_size);
 	result = rt_mtd_nor_erase_block(RT_MTD_NOR_DEVICE(sb->s_dev), jeb->offset, c->sector_size);
 	if (result != RT_EOK)
 		return -EIO;

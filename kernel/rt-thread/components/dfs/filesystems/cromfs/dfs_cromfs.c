@@ -12,6 +12,7 @@
 #include <dfs.h>
 #include <dfs_fs.h>
 #include <dfs_file.h>
+#include <dfs_common.h>
 
 #include "dfs_cromfs.h"
 
@@ -487,104 +488,6 @@ static void cromfs_dirent_cache_destroy(cromfs_info *ci)
     }
 }
 
-/**********************************/
-
-static int dfs_cromfs_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
-{
-    struct rt_device_blk_geometry geometry;
-    uint32_t len = 0;
-    cromfs_info *ci = NULL;
-
-    ci = (cromfs_info *)malloc(sizeof *ci);
-    if (!ci)
-    {
-        return -ENOMEM;
-    }
-
-    memset(ci, 0, sizeof *ci);
-    ci->device = fs->dev_id;
-    ci->partition_size = UINT32_MAX;
-    if (ci->device->type == RT_Device_Class_Block)
-    {
-        memset(&geometry, 0, sizeof geometry);
-        if (rt_device_control(ci->device, RT_DEVICE_CTRL_BLK_GETGEOME, &geometry) != RT_EOK ||
-                geometry.bytes_per_sector == 0)
-        {
-            free(ci);
-            return -EIO;
-        }
-        ci->bytes_per_sector = geometry.bytes_per_sector;
-        ci->read_bytes = cromfs_blk_read_bytes;
-        /* Reads stay on the device whatever size the image claims; a
-         * device of 4 GiB or more is beyond the 32-bit format anyway */
-        if (geometry.sector_count <= UINT32_MAX / geometry.bytes_per_sector)
-        {
-            ci->partition_size = (uint32_t)(geometry.sector_count * geometry.bytes_per_sector);
-        }
-    }
-    else
-    {
-        ci->read_bytes = cromfs_noblk_read_bytes;
-    }
-
-    len = cromfs_read_bytes(ci, 0, &ci->part_info, sizeof ci->part_info);
-    if (len != sizeof ci->part_info ||
-            memcmp(ci->part_info.magic, CROMFS_MAGIC, sizeof ci->part_info.magic) != 0)
-    {
-        free(ci);
-        return -RT_ERROR;
-    }
-    if (ci->part_info.partition_size < ci->partition_size)
-    {
-        ci->partition_size = ci->part_info.partition_size;
-    }
-    rt_mutex_init(&ci->lock, "crom", RT_IPC_FLAG_FIFO);
-    ci->cromfs_avl_root = NULL;
-
-    rt_list_init(&ci->cromfs_dirent_cache_head);
-    ci->cromfs_dirent_cache_nr = 0;
-    fs->data = ci;
-
-    return RT_EOK;
-}
-
-static int dfs_cromfs_unmount(struct dfs_filesystem *fs)
-{
-    rt_err_t result = RT_EOK;
-    cromfs_info *ci = NULL;
-
-    ci = (cromfs_info *)fs->data;
-
-    result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
-    if (result != RT_EOK)
-    {
-        return -RT_ERROR;
-    }
-
-    /* Every open file or directory holds a file_info in the tree until its
-     * last close: freeing them would leave the open descriptors dangling */
-    if (ci->cromfs_avl_root)
-    {
-        rt_mutex_release(&ci->lock);
-        return -EBUSY;
-    }
-
-    cromfs_dirent_cache_destroy(ci);
-
-    /* Wakes any waiter with an error; this RT-Thread unlinks a held mutex
-     * from its owner's taken list */
-    rt_mutex_detach(&ci->lock);
-
-    free(ci);
-
-    return RT_EOK;
-}
-
-static int dfs_cromfs_ioctl(struct dfs_fd *file, int cmd, void *args)
-{
-    return -EIO;
-}
-
 /* Header and name, including the padding consumed by directory iteration. */
 static size_t cromfs_dirent_len(const cromfs_dirent_item *di)
 {
@@ -718,129 +621,9 @@ static uint32_t dfs_cromfs_lookup(cromfs_info *ci, const char *path, int* is_dir
     return ret;
 }
 
-static int fill_file_data(file_info *fi)
-{
-    int ret = -1;
-    cromfs_info *ci = NULL;
-    void *compressed_file_buff = NULL;
-    uint32_t size = 0, osize = 0;
-
-    if (!fi->data_valid)
-    {
-        RT_ASSERT(fi->buff != NULL);
-
-        ci = fi->ci;
-        osize = fi->size;
-        size = fi->partition_size;
-
-        compressed_file_buff = (void *)malloc(size);
-        if (!compressed_file_buff)
-        {
-            goto end;
-        }
-        if (cromfs_read_bytes(ci, fi->partition_pos, compressed_file_buff, size) != size)
-        {
-            goto end;
-        }
-        {
-            uLongf out_len = (uLongf)osize;
-            if (uncompress((uint8_t *)fi->buff, &out_len, (uint8_t *)compressed_file_buff, size) != Z_OK ||
-                out_len != (uLongf)osize)
-            {
-                goto end;
-            }
-        }
-        fi->data_valid = 1;
-    }
-    ret = 0;
-end:
-    if (compressed_file_buff)
-    {
-        free(compressed_file_buff);
-    }
-    return ret;
-}
-
-static int dfs_cromfs_read(struct dfs_fd *file, void *buf, size_t count)
-{
-    rt_err_t result = RT_EOK;
-    struct dfs_filesystem *fs = NULL;
-    file_info *fi = NULL;
-    cromfs_info *ci = NULL;
-    size_t length;
-    off_t pos = file->pos;
-
-    fs = (struct dfs_filesystem *)file->fnode->fs;
-    ci = (cromfs_info *)fs->data;
-    fi = (file_info *)file->fnode->data;
-
-    if (pos < 0)
-        return -EINVAL;
-    if ((size_t)pos >= fi->size)
-        return 0;
-    length = fi->size - (size_t)pos;
-    if (length > count)
-        length = count;
-
-    if (length > 0)
-    {
-        RT_ASSERT(fi->size != 0);
-
-        if (fi->buff)
-        {
-            int fill_ret = 0;
-
-            /* An error, not end of file: the data is unreadable */
-            result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
-            if (result != RT_EOK)
-            {
-                return -EIO;
-            }
-            fill_ret = fill_file_data(fi);
-            rt_mutex_release(&ci->lock);
-            if (fill_ret < 0)
-            {
-                return -EIO;
-            }
-
-            memcpy(buf, fi->buff + pos, length);
-        }
-        else
-        {
-            void *di_mem = NULL;
-
-            result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
-            if (result != RT_EOK)
-            {
-                return -EIO;
-            }
-            di_mem = cromfs_dirent_cache_get(ci, fi->partition_pos, fi->size);
-            if (di_mem)
-            {
-                memcpy(buf, (char*)di_mem + pos, length);
-            }
-            rt_mutex_release(&ci->lock);
-            if (!di_mem)
-            {
-                return -EIO;
-            }
-        }
-        /* update file current position */
-        file->pos = pos + length;
-    }
-
-    return length;
-}
-
-static int dfs_cromfs_lseek(struct dfs_fd *file, off_t offset)
-{
-    if (offset <= file->fnode->size)
-    {
-        file->pos = offset;
-        return file->pos;
-    }
-    return -EIO;
-}
+/*
+ * File operations
+ */
 
 static file_info *get_file_info(cromfs_info *ci, uint32_t partition_pos)
 {
@@ -927,32 +710,47 @@ static void deref_file_info(cromfs_info *ci, uint32_t partition_pos)
     }
 }
 
-static int dfs_cromfs_close(struct dfs_fd *file)
+static int fill_file_data(file_info *fi)
 {
-    file_info *fi = NULL;
-    struct dfs_filesystem *fs = NULL;
+    int ret = -1;
     cromfs_info *ci = NULL;
-    rt_err_t result = 0;
+    void *compressed_file_buff = NULL;
+    uint32_t size = 0, osize = 0;
 
-    RT_ASSERT(file->fnode->ref_count > 0);
-    if (file->fnode->ref_count > 1)
+    if (!fi->data_valid)
     {
-        return 0;
+        RT_ASSERT(fi->buff != NULL);
+
+        ci = fi->ci;
+        osize = fi->size;
+        size = fi->partition_size;
+
+        compressed_file_buff = (void *)malloc(size);
+        if (!compressed_file_buff)
+        {
+            goto end;
+        }
+        if (cromfs_read_bytes(ci, fi->partition_pos, compressed_file_buff, size) != size)
+        {
+            goto end;
+        }
+        {
+            uLongf out_len = (uLongf)osize;
+            if (uncompress((uint8_t *)fi->buff, &out_len, (uint8_t *)compressed_file_buff, size) != Z_OK ||
+                out_len != (uLongf)osize)
+            {
+                goto end;
+            }
+        }
+        fi->data_valid = 1;
     }
-
-    fi = (file_info *)file->fnode->data;
-    fs = (struct dfs_filesystem *)file->fnode->fs;
-    ci = (cromfs_info *)fs->data;
-
-    result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
-    if (result != RT_EOK)
+    ret = 0;
+end:
+    if (compressed_file_buff)
     {
-        return -RT_ERROR;
+        free(compressed_file_buff);
     }
-    deref_file_info(ci, fi->partition_pos);
-    rt_mutex_release(&ci->lock);
-    file->fnode->data = NULL;
-    return RT_EOK;
+    return ret;
 }
 
 static int dfs_cromfs_open(struct dfs_fd *file)
@@ -974,13 +772,7 @@ static int dfs_cromfs_open(struct dfs_fd *file)
     RT_ASSERT(file->fnode->ref_count > 0);
     if (file->fnode->ref_count > 1)
     {
-        if (file->fnode->type == FT_DIRECTORY
-                && !(file->flags & O_DIRECTORY))
-        {
-            return -ENOENT;
-        }
-        file->pos = 0;
-        return 0;
+        return dfs_open_again(file);
     }
 
     fs = file->fnode->fs;
@@ -1008,7 +800,7 @@ static int dfs_cromfs_open(struct dfs_fd *file)
         /* entry is a file, but open it as a directory */
         if (file->flags & O_DIRECTORY)
         {
-            ret = -ENOENT;
+            ret = -ENOTDIR;
             goto end;
         }
         file->fnode->type = FT_REGULAR;
@@ -1039,7 +831,7 @@ static int dfs_cromfs_open(struct dfs_fd *file)
     rt_mutex_release(&ci->lock);
     if (!fi)
     {
-        ret = -ENOENT;
+        ret = -ENOMEM;
         goto end;
     }
 
@@ -1059,46 +851,117 @@ end:
     return ret;
 }
 
-static int dfs_cromfs_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
+static int dfs_cromfs_close(struct dfs_fd *file)
 {
-    uint32_t size = 0, osize = 0;
-    int is_dir = 0;
+    file_info *fi = NULL;
+    struct dfs_filesystem *fs = NULL;
     cromfs_info *ci = NULL;
-    uint32_t file_pos = 0;
+    rt_err_t result = 0;
 
+    RT_ASSERT(file->fnode->ref_count > 0);
+    if (file->fnode->ref_count > 1)
+    {
+        return 0;
+    }
+
+    fi = (file_info *)file->fnode->data;
+    fs = (struct dfs_filesystem *)file->fnode->fs;
     ci = (cromfs_info *)fs->data;
 
-    file_pos = dfs_cromfs_lookup(ci, path, &is_dir, &size, &osize);
-    if (file_pos == CROMFS_POS_ERROR)
+    result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
+    if (result != RT_EOK)
     {
-        return -ENOENT;
+        return -RT_ERROR;
     }
-
-    st->st_dev = 0;
-    st->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH |
-        S_IWUSR | S_IWGRP | S_IWOTH;
-
-    if (is_dir)
-    {
-        st->st_mode &= ~S_IFREG;
-        st->st_mode |= S_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;
-        st->st_size = size;
-    }
-    else
-    {
-        st->st_size = osize;
-    }
-
-    st->st_mtime = 0;
-
+    deref_file_info(ci, fi->partition_pos);
+    rt_mutex_release(&ci->lock);
+    file->fnode->data = NULL;
     return RT_EOK;
+}
+
+static int dfs_cromfs_ioctl(struct dfs_fd *file, int cmd, void *args)
+{
+    return -EIO;
+}
+
+static int dfs_cromfs_read(struct dfs_fd *file, void *buf, size_t count)
+{
+    rt_err_t result = RT_EOK;
+    struct dfs_filesystem *fs = NULL;
+    file_info *fi = NULL;
+    cromfs_info *ci = NULL;
+    size_t length;
+    off_t pos = file->pos;
+
+    fs = (struct dfs_filesystem *)file->fnode->fs;
+    ci = (cromfs_info *)fs->data;
+    fi = (file_info *)file->fnode->data;
+
+    if (file->fnode->type == FT_DIRECTORY || fi->is_dir)
+        return -EISDIR;
+    if (pos < 0)
+        return -EINVAL;
+    if ((size_t)pos >= fi->size)
+        return 0;
+    length = fi->size - (size_t)pos;
+    if (length > count)
+        length = count;
+
+    if (length > 0)
+    {
+        RT_ASSERT(fi->size != 0);
+
+        if (fi->buff)
+        {
+            int fill_ret = 0;
+
+            /* An error, not end of file: the data is unreadable */
+            result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
+            if (result != RT_EOK)
+            {
+                return -EIO;
+            }
+            fill_ret = fill_file_data(fi);
+            rt_mutex_release(&ci->lock);
+            if (fill_ret < 0)
+            {
+                return -EIO;
+            }
+
+            memcpy(buf, fi->buff + pos, length);
+        }
+        else
+        {
+            void *di_mem = NULL;
+
+            result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
+            if (result != RT_EOK)
+            {
+                return -EIO;
+            }
+            di_mem = cromfs_dirent_cache_get(ci, fi->partition_pos, fi->size);
+            if (di_mem)
+            {
+                memcpy(buf, (char*)di_mem + pos, length);
+            }
+            rt_mutex_release(&ci->lock);
+            if (!di_mem)
+            {
+                return -EIO;
+            }
+        }
+        /* update file current position */
+        file->pos = pos + length;
+    }
+
+    return length;
 }
 
 static int dfs_cromfs_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
 {
     uint32_t index = 0;
-    uint8_t *name = NULL;
-    struct dirent *d = NULL;
+    size_t skip = file->pos / sizeof(struct dirent);
+    size_t off = 0;
     file_info *fi = NULL;
     cromfs_info *ci = NULL;
     cromfs_dirent_item *dirent = NULL, *sub_dirent = NULL;
@@ -1148,44 +1011,41 @@ static int dfs_cromfs_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_
         return -EINVAL;
     }
 
-    for (index = 0; index < count && file->pos < file->fnode->size; index++)
+    /* Entries differ in length, while the position counts
+     * sizeof(struct dirent) per entry, as on every file system (lseek() and
+     * seekdir() take a getdents d_off): walk from the start. */
+    while (index < count && off < fi->size)
     {
+        char name[sizeof(((struct dirent *)0)->d_name)];
         uint32_t name_size = 0;
 
-        d = dirp + index;
         /* the entry header and name must lie inside the fi->size buffer */
-        sub_dirent = cromfs_dirent_at(dirent, fi->size, (size_t)file->pos);
+        sub_dirent = cromfs_dirent_at(dirent, fi->size, off);
         if (!sub_dirent)
         {
             corrupt = 1;
             break;
         }
-        name = sub_dirent->dirent.name;
-
-        /* fill dirent */
-        if (sub_dirent->dirent.attr == CROMFS_DIRENT_ATTR_DIR)
+        off += cromfs_dirent_len(sub_dirent);
+        if (skip > 0)
         {
-            d->d_type = DT_DIR;
-        }
-        else
-        {
-            d->d_type = DT_REG;
+            skip--;
+            continue;
         }
 
-        /* d_name holds 255 bytes + NUL; the image format allows longer names */
+        /* the image has no NUL after a name and allows longer ones */
         name_size = sub_dirent->dirent.name_size;
-        if (name_size >= sizeof(d->d_name))
+        if (name_size >= sizeof(name))
         {
-            name_size = sizeof(d->d_name) - 1;
+            name_size = sizeof(name) - 1;
         }
-        d->d_namlen = name_size;
-        d->d_reclen = (rt_uint16_t)sizeof(struct dirent);
-        memcpy(d->d_name, (char *)name, name_size);
-        d->d_name[name_size] = '\0';
-
-        /* move to next position */
-        file->pos += cromfs_dirent_len(sub_dirent);
+        memcpy(name, sub_dirent->dirent.name, name_size);
+        name[name_size] = '\0';
+        dfs_dirent_fill(&dirp[index], name,
+                        sub_dirent->dirent.attr == CROMFS_DIRENT_ATTR_DIR ? DT_DIR : DT_REG);
+        index++;
     }
+    file->pos += index * sizeof(struct dirent);
 
     free(dirent);
 
@@ -1205,14 +1065,129 @@ static const struct dfs_file_ops _crom_fops =
     dfs_cromfs_read,
     NULL,
     NULL,
-    dfs_cromfs_lseek,
+    dfs_seek_any,
     dfs_cromfs_getdents,
 };
+
+/*
+ * File system operations
+ */
+
+static int dfs_cromfs_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
+{
+    struct rt_device_blk_geometry geometry;
+    uint32_t len = 0;
+    cromfs_info *ci = NULL;
+
+    ci = (cromfs_info *)malloc(sizeof *ci);
+    if (!ci)
+    {
+        return -ENOMEM;
+    }
+
+    memset(ci, 0, sizeof *ci);
+    ci->device = fs->dev_id;
+    ci->partition_size = UINT32_MAX;
+    if (ci->device->type == RT_Device_Class_Block)
+    {
+        memset(&geometry, 0, sizeof geometry);
+        if (rt_device_control(ci->device, RT_DEVICE_CTRL_BLK_GETGEOME, &geometry) != RT_EOK ||
+                geometry.bytes_per_sector == 0)
+        {
+            free(ci);
+            return -EIO;
+        }
+        ci->bytes_per_sector = geometry.bytes_per_sector;
+        ci->read_bytes = cromfs_blk_read_bytes;
+        /* Reads stay on the device whatever size the image claims; a
+         * device of 4 GiB or more is beyond the 32-bit format anyway */
+        if (geometry.sector_count <= UINT32_MAX / geometry.bytes_per_sector)
+        {
+            ci->partition_size = (uint32_t)(geometry.sector_count * geometry.bytes_per_sector);
+        }
+    }
+    else
+    {
+        ci->read_bytes = cromfs_noblk_read_bytes;
+    }
+
+    len = cromfs_read_bytes(ci, 0, &ci->part_info, sizeof ci->part_info);
+    if (len != sizeof ci->part_info ||
+            memcmp(ci->part_info.magic, CROMFS_MAGIC, sizeof ci->part_info.magic) != 0)
+    {
+        free(ci);
+        return -RT_ERROR;
+    }
+    if (ci->part_info.partition_size < ci->partition_size)
+    {
+        ci->partition_size = ci->part_info.partition_size;
+    }
+    rt_mutex_init(&ci->lock, "crom", RT_IPC_FLAG_FIFO);
+    ci->cromfs_avl_root = NULL;
+
+    rt_list_init(&ci->cromfs_dirent_cache_head);
+    ci->cromfs_dirent_cache_nr = 0;
+    fs->data = ci;
+
+    return RT_EOK;
+}
+
+static int dfs_cromfs_unmount(struct dfs_filesystem *fs)
+{
+    rt_err_t result = RT_EOK;
+    cromfs_info *ci = NULL;
+
+    ci = (cromfs_info *)fs->data;
+
+    result =  rt_mutex_take(&ci->lock, RT_WAITING_FOREVER);
+    if (result != RT_EOK)
+    {
+        return -RT_ERROR;
+    }
+
+    /* Every open file or directory holds a file_info in the tree until its
+     * last close: freeing them would leave the open descriptors dangling */
+    if (ci->cromfs_avl_root)
+    {
+        rt_mutex_release(&ci->lock);
+        return -EBUSY;
+    }
+
+    cromfs_dirent_cache_destroy(ci);
+
+    /* Wakes any waiter with an error; this RT-Thread unlinks a held mutex
+     * from its owner's taken list */
+    rt_mutex_detach(&ci->lock);
+
+    free(ci);
+
+    return RT_EOK;
+}
+
+static int dfs_cromfs_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
+{
+    uint32_t size = 0, osize = 0;
+    int is_dir = 0;
+    cromfs_info *ci = NULL;
+    uint32_t file_pos = 0;
+
+    ci = (cromfs_info *)fs->data;
+
+    file_pos = dfs_cromfs_lookup(ci, path, &is_dir, &size, &osize);
+    if (file_pos == CROMFS_POS_ERROR)
+    {
+        return -ENOENT;
+    }
+
+    dfs_stat_fill(st, is_dir ? S_IFDIR : S_IFREG, is_dir ? size : osize);
+
+    return RT_EOK;
+}
 
 static const struct dfs_filesystem_ops _cromfs =
 {
     "crom",
-    DFS_FS_FLAG_DEFAULT,
+    DFS_FS_FLAG_DEFAULT | DFS_FS_FLAG_LSEEK_POS,
     &_crom_fops,
 
     dfs_cromfs_mount,

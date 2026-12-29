@@ -113,6 +113,9 @@ struct jffs2_sb_info {
 	uint32_t fsdata_len;
 #endif
 
+	/* Data of nodes that were read in part, NULL: none is kept */
+	struct dfs_cache *read_cache;
+
 	/* OS-private pointer for getting back to master superblock info */
 	void *os_priv;
 };

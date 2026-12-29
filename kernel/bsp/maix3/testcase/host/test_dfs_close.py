@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a file close and a first open serialize per path, not globally.
 
-Compiles the production dfs/src/dfs.c, dfs/src/dfs_file.c and
+Compiles the production dfs/src/dfs.c, dfs_file.c, dfs_common.c and
 dfs/filesystems/devfs/devfs.c unmodified against RT-Thread stubs backed by
 POSIX threads, and drives them from several real threads. Mutexes are
 recursive, as RT-Thread's are; semaphores count.
@@ -36,6 +36,14 @@ worker thread and return once it has finished or blocked.
 - A backend that opens its own path from inside its close gets -EDEADLK.
 - Later opens of one path run one at a time (drivers assume it).
 - A queued close retried from fd_new() does not wait for a busy path.
+- sync() flushes the open files; names that DFS only holds for an unlink or
+  a rename have no file behind them, so it passes them over.
+- A later open that fails while the last close waits for it: that close is the
+  backend's last one, and an unlinked file is deleted.
+- A file left open on a file system that is gone: open(), stat(), unlink() and
+  sync() of its name go to the file system mounted there now.
+- unlink() of an open read-only file is refused only where the backend would
+  refuse it, too (DFS_FS_FLAG_KEEP_RDONLY).
 Run with python3 -B kernel/bsp/maix3/testcase/host/test_dfs_close.py.
 """
 from pathlib import Path
@@ -88,6 +96,7 @@ typedef int16_t rt_int16_t;
 typedef uint16_t rt_uint16_t;
 typedef int32_t rt_int32_t;
 typedef uint32_t rt_uint32_t;
+typedef uint64_t rt_uint64_t;
 typedef rt_ubase_t rt_size_t;
 typedef rt_base_t rt_off_t;
 typedef int rt_bool_t;
@@ -151,6 +160,7 @@ static inline void rt_list_insert_before(rt_list_t *l, rt_list_t *n)
     l->prev->next = n; n->prev = l->prev; l->prev = n; n->next = l;
 }
 static inline int rt_list_isempty(const rt_list_t *l) { return l->next == l; }
+#define rt_list_for_each(pos, head) for (pos = (head)->next; pos != (head); pos = pos->next)
 
 enum rt_object_class_type { RT_Object_Class_Device = 0x09, RT_Object_Class_Static = 0x80 };
 struct rt_object { char name[RT_NAME_MAX]; rt_uint8_t type; rt_uint8_t flag; rt_list_t list; };
@@ -167,6 +177,8 @@ enum rt_device_class_type {
     RT_Device_Class_Char = 0, RT_Device_Class_Block, RT_Device_Class_Pipe = 16, RT_Device_Class_Bus = 31,
 };
 typedef struct rt_device *rt_device_t;
+#define RT_DEVICE_CTRL_BLK_GETGEOME 0x11
+struct rt_device_blk_geometry { rt_uint64_t sector_count; rt_uint32_t bytes_per_sector, block_size; };
 struct rt_device_ops {
     rt_err_t (*init)(rt_device_t dev);
     rt_err_t (*open)(rt_device_t dev, rt_uint16_t oflag);
@@ -473,6 +485,39 @@ struct dfs_filesystem *dfs_filesystem_lookup(const char *path)
 {
     return strncmp(path, "/dev", 4) == 0 ? &devfs : RT_NULL;
 }
+/* As dfs_fs.c, for file systems that stay mounted. fs_users: an operation gives
+ * back what it took. */
+static int fs_users;
+struct dfs_filesystem *dfs_filesystem_get(const char *path)
+{
+    struct dfs_filesystem *fs = dfs_filesystem_lookup(path);
+
+    if (fs)
+        __atomic_add_fetch(&fs_users, 1, __ATOMIC_SEQ_CST);
+    return fs;
+}
+rt_bool_t dfs_filesystem_hold(struct dfs_filesystem *fs, rt_uint32_t id)
+{
+    __atomic_add_fetch(&fs_users, 1, __ATOMIC_SEQ_CST);
+    return RT_TRUE;
+}
+void dfs_filesystem_put(struct dfs_filesystem *fs)
+{
+    RT_ASSERT(__atomic_fetch_sub(&fs_users, 1, __ATOMIC_SEQ_CST) > 0);
+}
+rt_bool_t dfs_filesystem_gone(struct dfs_filesystem *fs, rt_uint32_t id) { return fs->id != id; }
+rt_bool_t dfs_filesystem_has_submount(const char *path) { return RT_FALSE; }
+/* The file system at /dev is unmounted and another one mounted there. */
+void test_remount_fs(void) { devfs.id++; }
+/* Another file system on /dev for a case; returns the one before. */
+const struct dfs_filesystem_ops *test_swap_fs(const struct dfs_filesystem_ops *ops)
+{
+    const struct dfs_filesystem_ops *old = devfs.ops;
+
+    devfs.ops = ops;
+    return old;
+}
+int test_fs_users(void) { return __atomic_load_n(&fs_users, __ATOMIC_SEQ_CST); }
 """
 
 CASES = r"""
@@ -492,6 +537,9 @@ void test_run_on_worker(void (*job)(void));
 int test_worker_wait(int ms);
 void test_register_device(struct rt_device *dev, const char *name);
 int dfs_init(void);
+int test_fs_users(void);
+const struct dfs_filesystem_ops *test_swap_fs(const struct dfs_filesystem_ops *ops);
+void test_remount_fs(void);
 
 static unsigned failures;
 #define CHECK(cond) do { if (!(cond)) { failures++; \
@@ -1305,6 +1353,243 @@ static void test_own_path_from_close(void)
     memset(&other.opens, 0, sizeof(other) - offsetof(struct drv, opens));
 }
 
+/* --- sync() while files are open, deleted and renamed ------------------ */
+
+static int files_flushes, files_sync_inside, files_sync_finished;
+static void sync_all(void) { dfs_file_sync_all(); }
+/* From inside the backend, while DFS holds the names: sync() has to leave
+ * them alone, and must not wait for them. */
+static void files_backend(void)
+{
+    if (!files_sync_inside)
+        return;
+    test_run_on_worker(sync_all);
+    files_sync_finished = test_worker_wait(1000);
+}
+static int files_open(struct dfs_fd *fd) { return 0; }
+static int files_close(struct dfs_fd *fd) { return 0; }
+static int files_flush(struct dfs_fd *fd) { files_flushes++; return 0; }
+static int files_unlink(struct dfs_filesystem *fs, const char *path) { files_backend(); return 0; }
+static int files_rename(struct dfs_filesystem *fs, const char *from, const char *to)
+{
+    files_backend();
+    return 0;
+}
+static const struct dfs_file_ops files_fops = {
+    .open = files_open, .close = files_close, .flush = files_flush,
+};
+static const struct dfs_filesystem_ops files_ops = {
+    .name = "files", .fops = &files_fops, .unlink = files_unlink, .rename = files_rename,
+};
+
+static void test_sync_leaves_held_names_alone(void)
+{
+    const struct dfs_filesystem_ops *devfs_ops = test_swap_fs(&files_ops);
+    int fd;
+
+    fd = open_fd("/dev/open");
+    CHECK(fd >= 0);
+    dfs_file_sync_all();
+    CHECK(files_flushes == 1);
+
+    files_sync_inside = 1;
+    CHECK(dfs_file_unlink("/dev/gone") == 0);
+    CHECK(files_sync_finished && files_flushes == 2);
+    files_sync_finished = 0;
+    CHECK(dfs_file_rename("/dev/from", "/dev/to") == 0);
+    CHECK(files_sync_finished && files_flushes == 3);
+    files_sync_inside = 0;
+
+    /* Deleted while it is open: nobody can open it any more. */
+    CHECK(dfs_file_unlink("/dev/open") == 0);
+    dfs_file_sync_all();
+    CHECK(files_flushes == 3);
+    CHECK(close_fd(fd) == 0);
+    dfs_file_sync_all();
+    CHECK(files_flushes == 3);
+    test_swap_fs(devfs_ops);
+}
+
+/* --- A later open that fails while the last close waits for it ------ */
+
+/* dfs_mmap.c with nothing mapped. A close that runs between the end of a failed
+ * open and the drop of its reference gets its chance here. */
+static int end_resize_ms;
+struct dfs_map *dfs_map_begin_resize(struct dfs_fnode *fnode, size_t *old_size)
+{
+    *old_size = 0;
+    return NULL;
+}
+void dfs_map_end_resize(struct dfs_fnode *fnode, struct dfs_map *map, size_t old_size)
+{
+    if (end_resize_ms)
+        usleep(end_resize_ms * 1000);
+}
+int dfs_map_read(struct dfs_fd *file, void *buf, size_t len) { return -EIO; }
+int dfs_map_write(struct dfs_fd *file, const void *buf, size_t len) { return -EIO; }
+int dfs_map_flush(struct dfs_fnode *fnode) { return 0; }
+
+static struct dfs_fd *failing_fd;
+static int failing_result, held_unlinks, held_last_closes;
+static pthread_mutex_t held_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t held_cond = PTHREAD_COND_INITIALIZER;
+static int held_gate, held_in_gate;
+
+static int held_open(struct dfs_fd *fd)
+{
+    if (fd->fnode->ref_count == 1)
+        return 0;
+    pthread_mutex_lock(&held_lock);
+    held_in_gate = 1;
+    pthread_cond_broadcast(&held_cond);
+    while (held_gate)
+        pthread_cond_wait(&held_cond, &held_lock);
+    pthread_mutex_unlock(&held_lock);
+    return -EEXIST;
+}
+static int held_close(struct dfs_fd *fd)
+{
+    held_last_closes += fd->fnode->ref_count == 1;
+    return 0;
+}
+static int held_unlink(struct dfs_filesystem *fs, const char *path) { held_unlinks++; return 0; }
+static const struct dfs_file_ops held_fops = { .open = held_open, .close = held_close };
+static const struct dfs_filesystem_ops held_ops = {
+    .name = "held", .fops = &held_fops, .unlink = held_unlink,
+};
+static void close_held(void) { CHECK(close_fd(race_fd) == 0); }
+static void open_held(void)
+{
+    failing_result = dfs_file_open(failing_fd, "/dev/held", O_RDWR | O_CREAT | O_EXCL);
+}
+
+static void test_failed_later_open_and_last_close(void)
+{
+    const struct dfs_filesystem_ops *devfs_ops = test_swap_fs(&held_ops);
+    struct timed opener, closer;
+    int fd = fd_new();
+
+    race_fd = open_fd("/dev/held");
+    CHECK(race_fd >= 0);
+    failing_fd = fd_get(fd);
+    held_gate = 1;
+    thread_run(&opener, open_held, 0);
+    pthread_mutex_lock(&held_lock);
+    while (!held_in_gate)
+        pthread_cond_wait(&held_cond, &held_lock);
+    pthread_mutex_unlock(&held_lock);
+
+    CHECK(dfs_file_unlink("/dev/held") == 0 && held_unlinks == 0);
+    CHECK(!thread_run(&closer, close_held, 100));    /* waits for the open */
+
+    end_resize_ms = 100;
+    pthread_mutex_lock(&held_lock);
+    held_gate = 0;
+    pthread_cond_broadcast(&held_cond);
+    pthread_mutex_unlock(&held_lock);
+    thread_join(&opener);
+    thread_join(&closer);
+    end_resize_ms = 0;
+
+    CHECK(failing_result == -EEXIST);
+    CHECK(held_last_closes == 1 && held_unlinks == 1);
+    CHECK(!path_is_open("/dev/held"));
+    fd_release(fd);
+    test_swap_fs(devfs_ops);
+}
+
+/* --- A file left open on a file system that is gone ------------------- */
+
+static off_t disk_size;
+static int sized_opens, sized_unlinks;
+static int sized_open(struct dfs_fd *fd)
+{
+    sized_opens++;
+    fd->fnode->size = disk_size;
+    return 0;
+}
+static int sized_unlink(struct dfs_filesystem *fs, const char *path) { sized_unlinks++; return 0; }
+static int sized_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0666;
+    st->st_size = disk_size;
+    return 0;
+}
+static const struct dfs_file_ops sized_fops = {
+    .open = sized_open, .close = files_close, .flush = files_flush,
+};
+static const struct dfs_filesystem_ops sized_ops = {
+    .name = "sized", .flags = DFS_FS_FLAG_OPEN_SIZE, .fops = &sized_fops,
+    .unlink = sized_unlink, .stat = sized_stat,
+};
+
+static void test_file_of_unmounted_fs(void)
+{
+    const struct dfs_filesystem_ops *devfs_ops = test_swap_fs(&sized_ops);
+    struct stat st;
+    int old, new, flushes;
+
+    disk_size = 10;
+    old = open_fd("/dev/file");
+    CHECK(old >= 0 && sized_opens == 1);
+    disk_size = 20;
+    CHECK(dfs_file_stat("/dev/file", &st) == 0 && st.st_size == 10);
+
+    /* The same name on the next file system is another file. */
+    test_remount_fs();
+    CHECK(!path_is_open("/dev/file"));
+    CHECK(dfs_file_stat("/dev/file", &st) == 0 && st.st_size == 20);
+    flushes = files_flushes;
+    dfs_file_sync_all();
+    CHECK(files_flushes == flushes);
+    new = open_fd("/dev/file");
+    CHECK(new >= 0 && sized_opens == 2);
+    CHECK(fd_get(new)->fnode != fd_get(old)->fnode);
+    disk_size = 30;
+    CHECK(dfs_file_stat("/dev/file", &st) == 0 && st.st_size == 20);
+
+    /* Closing the old one leaves the new one alone. */
+    CHECK(close_fd(old) == 0);
+    CHECK(path_is_open("/dev/file"));
+    CHECK(close_fd(new) == 0);
+    CHECK(!path_is_open("/dev/file"));
+    CHECK(dfs_file_unlink("/dev/file") == 0 && sized_unlinks == 1);
+    test_swap_fs(devfs_ops);
+}
+
+/* --- Deleting an open file that nobody may write to -------------------- */
+
+static int rdonly_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0444;
+    return 0;
+}
+static const struct dfs_filesystem_ops rdonly_ops = {
+    .name = "rdonly", .fops = &files_fops, .unlink = files_unlink, .stat = rdonly_stat,
+};
+static const struct dfs_filesystem_ops keep_rdonly_ops = {
+    .name = "keep", .flags = DFS_FS_FLAG_KEEP_RDONLY, .fops = &files_fops,
+    .unlink = files_unlink, .stat = rdonly_stat,
+};
+
+static void test_unlink_open_readonly(void)
+{
+    const struct dfs_filesystem_ops *devfs_ops = test_swap_fs(&rdonly_ops);
+    int fd = open_fd("/dev/ro");
+
+    CHECK(fd >= 0 && dfs_file_unlink("/dev/ro") == 0);
+    CHECK(close_fd(fd) == 0);
+
+    /* The backend would refuse it at the last close, where nobody sees it. */
+    test_swap_fs(&keep_rdonly_ops);
+    fd = open_fd("/dev/ro");
+    CHECK(fd >= 0 && dfs_file_unlink("/dev/ro") == -EACCES);
+    CHECK(close_fd(fd) == 0);
+    test_swap_fs(devfs_ops);
+}
+
 static void setup(struct drv *d, const char *name)
 {
     pthread_mutex_init(&d->lock, NULL);
@@ -1346,6 +1631,11 @@ int main(int argc, char **argv)
     RUN(own_path_from_close);
     RUN(later_opens_serialized);
     RUN(retry_skips_busy_path);
+    RUN(sync_leaves_held_names_alone);
+    RUN(failed_later_open_and_last_close);
+    RUN(file_of_unmounted_fs);
+    RUN(unlink_open_readonly);
+    CHECK(test_fs_users() == 0);
     if (failures) {
         fprintf(stderr, "%u check(s) failed\n", failures);
         _exit(1);
@@ -1357,7 +1647,8 @@ int main(int argc, char **argv)
 
 def build(directory, dfs_root=DFS):
     build_dir = Path(directory)
-    (build_dir / "rtconfig.h").write_text(RTCONFIG)
+    # user space: with dfs_map_*(), of which CASES has its own
+    (build_dir / "rtconfig.h").write_text(RTCONFIG + "#define RT_USING_USERSPACE\n")
     (build_dir / "stubs.h").write_text(STUBS)
     for name in ("rtthread.h", "rthw.h", "rtdbg.h", "rtdevice.h", "dfs_poll.h"):
         (build_dir / name).write_text('#include "stubs.h"\n')
@@ -1366,6 +1657,9 @@ def build(directory, dfs_root=DFS):
     (build_dir / "test.c").write_text(CASES)
     sources = [dfs_root / "src/dfs.c", dfs_root / "src/dfs_file.c",
                dfs_root / "filesystems/devfs/devfs.c", build_dir / "env.c", build_dir / "test.c"]
+    common = dfs_root / "src/dfs_common.c"
+    if common.exists():                 # not in a dfs tree from before it
+        sources.append(common)
     cc = [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Werror", "-g",
           "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
           "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-pthread",

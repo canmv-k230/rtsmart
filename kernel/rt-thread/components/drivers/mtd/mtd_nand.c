@@ -95,6 +95,18 @@ rt_err_t rt_mtd_nand_register_device(const char                *name,
     return rt_device_register(dev, name, RT_DEVICE_FLAG_RDWR | RT_DEVICE_FLAG_STANDALONE);
 }
 
+/* NOR devices have the type RT_Device_Class_MTD too. */
+rt_bool_t rt_mtd_is_nand_device(rt_device_t dev)
+{
+    if (dev == RT_NULL || dev->type != RT_Device_Class_MTD)
+        return RT_FALSE;
+#ifdef RT_USING_DEVICE_OPS
+    return dev->ops == &mtd_nand_ops;
+#else
+    return dev->read == _mtd_read;
+#endif
+}
+
 #if defined(RT_MTD_NAND_DEBUG) && defined(RT_USING_FINSH)
 #include <finsh.h>
 #define __is_print(ch) ((unsigned int)((ch) - ' ') < 127u - ' ')

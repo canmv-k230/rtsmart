@@ -7,56 +7,14 @@
  * Date           Author       Notes
  */
 
+#include <limits.h>
 #include <rtthread.h>
 #include <dfs.h>
 #include <dfs_fs.h>
 #include <dfs_file.h>
+#include <dfs_common.h>
 
 #include "dfs_romfs.h"
-
-int dfs_romfs_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
-{
-    struct romfs_dirent *root_dirent;
-
-    if (data == NULL)
-        return -EIO;
-
-    root_dirent = (struct romfs_dirent *)data;
-    fs->data = root_dirent;
-
-    return RT_EOK;
-}
-
-int dfs_romfs_unmount(struct dfs_filesystem *fs)
-{
-    return RT_EOK;
-}
-
-int dfs_romfs_ioctl(struct dfs_fd *file, int cmd, void *args)
-{
-    int ret = RT_EOK;
-    struct romfs_dirent *dirent;
-
-    dirent = (struct romfs_dirent *)file->fnode->data;
-    RT_ASSERT(dirent != NULL);
-
-    switch (cmd)
-    {
-    case RT_FIOGETADDR:
-        {
-            *(rt_ubase_t*)args = (rt_ubase_t)dirent->data;
-            break;
-        }
-    case RT_FIOFTRUNCATE:
-        {
-            break;
-        }
-    default:
-        ret = -RT_EINVAL;
-        break;
-    }
-    return ret;
-}
 
 rt_inline int check_dirent(struct romfs_dirent *dirent)
 {
@@ -132,8 +90,8 @@ struct romfs_dirent *dfs_romfs_lookup(struct romfs_dirent *root_dirent, const ch
                 }
                 else
                 {
-                    /* return file dirent */
-                    return &dirent[index];
+                    /* a path below a file; *size was never set for it */
+                    return NULL;
                 }
             }
         }
@@ -146,63 +104,9 @@ struct romfs_dirent *dfs_romfs_lookup(struct romfs_dirent *root_dirent, const ch
     return NULL;
 }
 
-int dfs_romfs_read(struct dfs_fd *file, void *buf, size_t count)
-{
-    rt_size_t length;
-    struct romfs_dirent *dirent;
-
-    dirent = (struct romfs_dirent *)file->fnode->data;
-    RT_ASSERT(dirent != NULL);
-
-    if (check_dirent(dirent) != 0)
-    {
-        return -EIO;
-    }
-
-    if (count < file->fnode->size - file->pos)
-        length = count;
-    else
-        length = file->fnode->size - file->pos;
-
-    if (length > 0)
-        memcpy(buf, &(dirent->data[file->pos]), length);
-
-    /* update file current position */
-    file->pos += length;
-
-    return length;
-}
-
-int dfs_romfs_lseek(struct dfs_fd *file, off_t offset)
-{
-    /* A directory's size counts entries; its position is in
-     * sizeof(struct dirent) units (getdents d_off). */
-    if (file->fnode->type == FT_DIRECTORY)
-    {
-        if (offset < 0 || (rt_size_t)offset > file->fnode->size * sizeof(struct dirent))
-            return -EINVAL;
-        file->pos = offset;
-        return (int)file->pos;
-    }
-    if (offset <= file->fnode->size)
-    {
-        file->pos = offset;
-        return file->pos;
-    }
-
-    return -EIO;
-}
-
-int dfs_romfs_close(struct dfs_fd *file)
-{
-    RT_ASSERT(file->fnode->ref_count > 0);
-    if (file->fnode->ref_count > 1)
-    {
-        return RT_EOK;
-    }
-    file->fnode->data = NULL;
-    return RT_EOK;
-}
+/*
+ * File operations
+ */
 
 int dfs_romfs_open(struct dfs_fd *file)
 {
@@ -219,13 +123,7 @@ int dfs_romfs_open(struct dfs_fd *file)
     RT_ASSERT(file->fnode->ref_count > 0);
     if (file->fnode->ref_count > 1)
     {
-        if (file->fnode->type == FT_DIRECTORY
-                && !(file->flags & O_DIRECTORY))
-        {
-            return -ENOENT;
-        }
-        file->pos = 0;
-        return 0;
+        return dfs_open_again(file);
     }
 
     fs = file->fnode->fs;
@@ -234,11 +132,6 @@ int dfs_romfs_open(struct dfs_fd *file)
     if (check_dirent(root_dirent) != 0)
     {
         return -EIO;
-    }
-
-    if (file->flags & (O_CREAT | O_WRONLY | O_APPEND | O_TRUNC | O_RDWR))
-    {
-        return -EINVAL;
     }
 
     dirent = dfs_romfs_lookup(root_dirent, file->fnode->path, &size);
@@ -261,7 +154,7 @@ int dfs_romfs_open(struct dfs_fd *file)
         /* entry is a file, but open it as a directory */
         if (file->flags & O_DIRECTORY)
         {
-            return -ENOENT;
+            return -ENOTDIR;
         }
         file->fnode->type = FT_REGULAR;
     }
@@ -270,6 +163,169 @@ int dfs_romfs_open(struct dfs_fd *file)
     file->fnode->size = size;
     file->pos = 0;
 
+    return RT_EOK;
+}
+
+int dfs_romfs_close(struct dfs_fd *file)
+{
+    RT_ASSERT(file->fnode->ref_count > 0);
+    if (file->fnode->ref_count > 1)
+    {
+        return RT_EOK;
+    }
+    file->fnode->data = NULL;
+    return RT_EOK;
+}
+
+int dfs_romfs_ioctl(struct dfs_fd *file, int cmd, void *args)
+{
+    int ret = RT_EOK;
+    struct romfs_dirent *dirent;
+
+    dirent = (struct romfs_dirent *)file->fnode->data;
+    RT_ASSERT(dirent != NULL);
+
+    switch (cmd)
+    {
+    case RT_FIOGETADDR:
+        {
+            *(rt_ubase_t*)args = (rt_ubase_t)dirent->data;
+            break;
+        }
+    case RT_FIOFTRUNCATE:
+        {
+            break;
+        }
+    default:
+        ret = -RT_EINVAL;
+        break;
+    }
+    return ret;
+}
+
+int dfs_romfs_read(struct dfs_fd *file, void *buf, size_t count)
+{
+    rt_size_t length;
+    struct romfs_dirent *dirent;
+    off_t pos = __atomic_load_n(&file->pos, __ATOMIC_RELAXED);
+
+    dirent = (struct romfs_dirent *)file->fnode->data;
+    RT_ASSERT(dirent != NULL);
+
+    if (check_dirent(dirent) != 0)
+    {
+        return -EIO;
+    }
+    if (file->fnode->type == FT_DIRECTORY || dirent->type == ROMFS_DIRENT_DIR)
+    {
+        return -EISDIR;
+    }
+
+    if (pos < 0)
+        return -EINVAL;
+    if ((rt_size_t)pos >= file->fnode->size)
+        return 0;
+    if (count < file->fnode->size - (rt_size_t)pos)
+        length = count;
+    else
+        length = file->fnode->size - (rt_size_t)pos;
+    if (length > (rt_size_t)INT_MAX)
+        length = (rt_size_t)INT_MAX;
+
+    if (length > 0)
+        memcpy(buf, &(dirent->data[(rt_size_t)pos]), length);
+
+    /* update file current position */
+    __atomic_store_n(&file->pos, pos + (off_t)length, __ATOMIC_RELAXED);
+
+    return (int)length;
+}
+
+int dfs_romfs_lseek(struct dfs_fd *file, off_t offset)
+{
+    /* A directory's size counts entries; its position is in
+     * sizeof(struct dirent) units (getdents d_off). */
+    if (file->fnode->type == FT_DIRECTORY)
+    {
+        if (offset < 0 || (rt_size_t)offset > file->fnode->size * sizeof(struct dirent))
+            return -EINVAL;
+        __atomic_store_n(&file->pos, offset, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    return dfs_seek_any(file, offset);
+}
+
+int dfs_romfs_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
+{
+    rt_size_t index;
+    rt_size_t entry_idx;
+    off_t pos = __atomic_load_n(&file->pos, __ATOMIC_RELAXED);
+    struct romfs_dirent *dirent, *sub_dirent;
+
+    dirent = (struct romfs_dirent *)file->fnode->data;
+    if (check_dirent(dirent) != 0)
+    {
+        return -EIO;
+    }
+    RT_ASSERT(dirent->type == ROMFS_DIRENT_DIR);
+
+    /* enter directory */
+    dirent = (struct romfs_dirent *)dirent->data;
+
+    /* make integer count */
+    count = (count / sizeof(struct dirent));
+    if (count == 0 || pos < 0)
+    {
+        return -EINVAL;
+    }
+
+    /* file->pos counts sizeof(struct dirent) per entry, as on the other
+     * filesystems: lseek()/seekdir() take a getdents d_off. */
+    entry_idx = (rt_size_t)pos / sizeof(struct dirent);
+    for (index = 0; index < count && entry_idx + index < file->fnode->size; index++)
+    {
+        sub_dirent = &dirent[entry_idx + index];
+        dfs_dirent_fill(&dirp[index], sub_dirent->name,
+                        sub_dirent->type == ROMFS_DIRENT_DIR ? DT_DIR : DT_REG);
+    }
+
+    __atomic_store_n(&file->pos, pos + (off_t)(index * sizeof(struct dirent)), __ATOMIC_RELAXED);
+
+    return (int)(index * sizeof(struct dirent));
+}
+
+static const struct dfs_file_ops _rom_fops =
+{
+    dfs_romfs_open,
+    dfs_romfs_close,
+    dfs_romfs_ioctl,
+    dfs_romfs_read,
+    NULL,
+    NULL,
+    dfs_romfs_lseek,
+    dfs_romfs_getdents,
+};
+
+/*
+ * File system operations
+ */
+
+int dfs_romfs_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
+{
+    struct romfs_dirent *root_dirent;
+
+    if (data == NULL)
+        return -EIO;
+
+    root_dirent = (struct romfs_dirent *)data;
+    fs->data = root_dirent;
+
+    return RT_EOK;
+}
+
+int dfs_romfs_unmount(struct dfs_filesystem *fs)
+{
     return RT_EOK;
 }
 
@@ -287,89 +343,15 @@ int dfs_romfs_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
         return -ENOENT;
     }
 
-    st->st_dev = 0;
-    st->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH |
-                  S_IWUSR | S_IWGRP | S_IWOTH;
-
-    if (dirent->type == ROMFS_DIRENT_DIR)
-    {
-        st->st_mode &= ~S_IFREG;
-        st->st_mode |= S_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;
-    }
-
-    st->st_size = dirent->size;
-    st->st_mtime = 0;
+    dfs_stat_fill(st, dirent->type == ROMFS_DIRENT_DIR ? S_IFDIR : S_IFREG, dirent->size);
 
     return RT_EOK;
 }
 
-int dfs_romfs_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
-{
-    rt_size_t index;
-    const char *name;
-    struct dirent *d;
-    struct romfs_dirent *dirent, *sub_dirent;
-
-    dirent = (struct romfs_dirent *)file->fnode->data;
-    if (check_dirent(dirent) != 0)
-    {
-        return -EIO;
-    }
-    RT_ASSERT(dirent->type == ROMFS_DIRENT_DIR);
-
-    /* enter directory */
-    dirent = (struct romfs_dirent *)dirent->data;
-
-    /* make integer count */
-    count = (count / sizeof(struct dirent));
-    if (count == 0)
-    {
-        return -EINVAL;
-    }
-
-    /* file->pos counts sizeof(struct dirent) per entry, as on the other
-     * filesystems: lseek()/seekdir() take a getdents d_off. */
-    index = 0;
-    for (index = 0; index < count &&
-         (rt_size_t)(file->pos / sizeof(struct dirent)) < file->fnode->size; index++)
-    {
-        d = dirp + index;
-
-        sub_dirent = &dirent[file->pos / sizeof(struct dirent)];
-        name = sub_dirent->name;
-
-        /* fill dirent */
-        if (sub_dirent->type == ROMFS_DIRENT_DIR)
-            d->d_type = DT_DIR;
-        else
-            d->d_type = DT_REG;
-
-        d->d_namlen = rt_strlen(name);
-        d->d_reclen = (rt_uint16_t)sizeof(struct dirent);
-        rt_strncpy(d->d_name, name, rt_strlen(name) + 1);
-
-        /* move to next position */
-        file->pos += sizeof(struct dirent);
-    }
-
-    return index * sizeof(struct dirent);
-}
-
-static const struct dfs_file_ops _rom_fops =
-{
-    dfs_romfs_open,
-    dfs_romfs_close,
-    dfs_romfs_ioctl,
-    dfs_romfs_read,
-    NULL,
-    NULL,
-    dfs_romfs_lseek,
-    dfs_romfs_getdents,
-};
 static const struct dfs_filesystem_ops _romfs =
 {
     "rom",
-    DFS_FS_FLAG_DEFAULT,
+    DFS_FS_FLAG_DEFAULT | DFS_FS_FLAG_LSEEK_POS,
     &_rom_fops,
 
     dfs_romfs_mount,

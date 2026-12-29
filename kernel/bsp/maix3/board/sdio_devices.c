@@ -39,31 +39,127 @@ static int board_sdio_boot_host(void)
 #define BOARD_SDIO_SECOND_CARD_MOUNT_POINT "/ext_data"
 
 #ifdef MOUNT_SECOND_CARD
-static const char *board_sdio_storage_device(int host)
-{
-    const char *partition_name = host == 0 ? "sd00" : "sd10";
-    const char *disk_name = host == 0 ? "sd0" : "sd1";
+#define BOARD_SDIO_SECOND_CARD_PARTITIONS  16
 
-    if (rt_device_find(partition_name))
+struct board_sdio_volume
+{
+    char name[RT_NAME_MAX];
+    rt_uint64_t sectors;
+};
+
+/* What can hold the file system of the card on host, best first: its
+ * partitions from the largest down, then the card itself, which may have no
+ * partition table. The first partition is often a small one: EFI on a card
+ * formatted by a Mac, /bin on a card that used to boot a board. */
+static int board_sdio_find_volumes(int host, struct board_sdio_volume *volumes)
+{
+    struct rt_device_blk_geometry disk;
+    char disk_name[RT_NAME_MAX];
+    rt_device_t device;
+    int count = 0;
+    int index;
+    int slot;
+
+    rt_snprintf(disk_name, sizeof(disk_name), "sd%d", host);
+    device = rt_device_find(disk_name);
+    if (!device)
     {
-        return partition_name;
+        return 0;
     }
-    if (rt_device_find(disk_name))
+    rt_memset(&disk, 0, sizeof(disk));
+    rt_device_control(device, RT_DEVICE_CTRL_BLK_GETGEOME, &disk);
+
+    rt_bool_t has_partitions = RT_FALSE;
+
+    for (index = 0; index < BOARD_SDIO_SECOND_CARD_PARTITIONS; index++)
     {
-        return disk_name;
+        struct board_sdio_volume volume;
+        struct dfs_partition part;
+
+        rt_snprintf(volume.name, sizeof(volume.name), "%s%d", disk_name, index);
+        device = rt_device_find(volume.name);
+        if (!device)
+        {
+            continue;
+        }
+        has_partitions = RT_TRUE;
+        rt_memset(&part, 0, sizeof(part));
+        rt_device_control(device, RT_DEVICE_CTRL_BLK_PARTITION, &part);
+        /* Every read of a partition that starts after the end of the card
+         * would run into a timeout. */
+        if ((rt_uint64_t)part.offset >= disk.sector_count)
+        {
+            LOG_W("%s starts after the end of the card, ignored", volume.name);
+            continue;
+        }
+
+        volume.sectors = part.size;
+        for (slot = count; slot > 0 && volumes[slot - 1].sectors < volume.sectors; slot--)
+        {
+            volumes[slot] = volumes[slot - 1];
+        }
+        volumes[slot] = volume;
+        count++;
     }
-    return RT_NULL;
+
+    if (!has_partitions)
+    {
+        rt_strncpy(volumes[count].name, disk_name, sizeof(volumes[count].name));
+        volumes[count].sectors = disk.sector_count;
+        count++;
+    }
+    return count;
 }
+
+/* The path that volume is mounted on, RT_NULL if it is not. */
+static const char *board_sdio_volume_path(const struct board_sdio_volume *volume)
+{
+    rt_device_t device = rt_device_find(volume->name);
+
+    return device ? dfs_filesystem_get_mounted_path(device) : RT_NULL;
+}
+
+/* Is one of the volumes mounted as the second card already? */
+static rt_bool_t board_sdio_volumes_mounted(const struct board_sdio_volume *volumes, int count)
+{
+    int i;
+
+    for (i = 0; i < count; i++)
+    {
+        const char *path = board_sdio_volume_path(&volumes[i]);
+
+        if (path && rt_strcmp(path, BOARD_SDIO_SECOND_CARD_MOUNT_POINT) == 0)
+        {
+            return RT_TRUE;
+        }
+    }
+    return RT_FALSE;
+}
+
+static struct rt_mutex board_sdio_cd_mount_lock;
+
+static int board_sdio_cd_mount_lock_init(void)
+{
+    return rt_mutex_init(&board_sdio_cd_mount_lock, "sd_mnt", RT_IPC_FLAG_PRIO);
+}
+INIT_PREV_EXPORT(board_sdio_cd_mount_lock_init);
 
 int board_sdio_cd_mount(int host)
 {
-    const char *device_name;
+    struct board_sdio_volume volumes[BOARD_SDIO_SECOND_CARD_PARTITIONS + 1];
     const char *mounted_path;
-    rt_device_t device;
     int result;
+    int count;
+    int i;
 
     result = kd_sdhci_wait_card(
         host, rt_tick_from_millisecond(BOARD_SDIO_CD_MOUNT_TIMEOUT_MS));
+    if (result == MMCSD_HOST_UNPLUGED || result == -RT_EBUSY)
+    {
+        /* -RT_EBUSY: card detect found the slot empty, it was never scanned */
+        LOG_I("no secondary card on SDIO%d", host);
+        return result;
+    }
     if (result != MMCSD_HOST_PLUGED)
     {
         LOG_E("secondary card detection failed on SDIO%d: %d",
@@ -71,53 +167,71 @@ int board_sdio_cd_mount(int host)
         return result;
     }
 
-    device_name = board_sdio_storage_device(host);
-    if (!device_name)
+    rt_mutex_take(&board_sdio_cd_mount_lock, RT_WAITING_FOREVER);
+
+    count = board_sdio_find_volumes(host, volumes);
+    if (count == 0)
     {
+        rt_mutex_release(&board_sdio_cd_mount_lock);
         LOG_E("secondary card block device was not registered on SDIO%d",
               host);
         return -RT_ERROR;
     }
-    device = rt_device_find(device_name);
-
-    mounted_path = dfs_filesystem_get_mounted_path(device);
-    if (mounted_path)
+    if (board_sdio_volumes_mounted(volumes, count))
     {
-        if (rt_strcmp(mounted_path, BOARD_SDIO_SECOND_CARD_MOUNT_POINT) != 0)
-        {
-            LOG_W("secondary card device %s is already mounted on %s",
-                  device_name, mounted_path);
-            return -RT_EBUSY;
-        }
+        rt_mutex_release(&board_sdio_cd_mount_lock);
         return RT_EOK;
     }
 
-    result = dfs_mount(device_name, BOARD_SDIO_SECOND_CARD_MOUNT_POINT,
-                       "elm", 0, RT_NULL);
-    if (result != RT_EOK)
+    for (i = 0; i < count; i++)
     {
-        device = rt_device_find(device_name);
-        if (!device)
+        mounted_path = board_sdio_volume_path(&volumes[i]);
+        if (mounted_path)
         {
-            return result;
+            rt_mutex_release(&board_sdio_cd_mount_lock);
+            LOG_W("secondary card device %s is already mounted on %s",
+                  volumes[i].name, mounted_path);
+            return -RT_EBUSY;
         }
-        mounted_path = dfs_filesystem_get_mounted_path(device);
-        if (mounted_path &&
-            rt_strcmp(mounted_path,
-                      BOARD_SDIO_SECOND_CARD_MOUNT_POINT) == 0)
+
+        if (dfs_mount(volumes[i].name, BOARD_SDIO_SECOND_CARD_MOUNT_POINT,
+                      "elm", 0, RT_NULL) == RT_EOK)
         {
+            rt_mutex_release(&board_sdio_cd_mount_lock);
+            LOG_I("mounted secondary card %s (%u MB) on %s", volumes[i].name,
+                  (unsigned int)(volumes[i].sectors >> 11),
+                  BOARD_SDIO_SECOND_CARD_MOUNT_POINT);
             return RT_EOK;
         }
 
-        LOG_E("failed to mount secondary card %s on %s: %d",
-              device_name, BOARD_SDIO_SECOND_CARD_MOUNT_POINT,
-              rt_get_errno());
-        return result;
+        result = rt_get_errno();
+        /* The card-detect worker and the boot can both get here. */
+        if (board_sdio_volumes_mounted(volumes, count))
+        {
+            rt_mutex_release(&board_sdio_cd_mount_lock);
+            return RT_EOK;
+        }
+        /* Only a volume without a file system is a reason to try the next
+         * one. A card that cannot be read must not end up with a smaller
+         * partition in place of the one with the recordings. */
+        if (result != -ENOENT)
+        {
+            rt_mutex_release(&board_sdio_cd_mount_lock);
+            LOG_E("failed to mount secondary card %s on %s: %d",
+                  volumes[i].name, BOARD_SDIO_SECOND_CARD_MOUNT_POINT, result);
+            return result;
+        }
+        if (i + 1 < count)
+        {
+            LOG_W("%s (%u MB) has no FAT or exFAT file system",
+                  volumes[i].name, (unsigned int)(volumes[i].sectors >> 11));
+        }
     }
 
-    LOG_I("mounted secondary card %s on %s", device_name,
-          BOARD_SDIO_SECOND_CARD_MOUNT_POINT);
-    return RT_EOK;
+    rt_mutex_release(&board_sdio_cd_mount_lock);
+    LOG_E("secondary card on SDIO%d has no file system, "
+          "please format it as exFAT or FAT32", host);
+    return -ENOENT;
 }
 
 static int board_sdio_secondary_host(void)

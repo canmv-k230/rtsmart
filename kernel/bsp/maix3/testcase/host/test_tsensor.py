@@ -311,7 +311,8 @@ def main():
                      "ioremap.h", "sysctl_clk.h", "riscv_io.h", "tick.h", "finsh.h"):
             (build / name).write_text('#include "stubs.h"\n')
         for header in ("tsensor/drv_ts.h", "tsensor/ts_hw.h",
-                       "k230_pm/k230_pm_thermal.h", "k230_pm/k230_pm_thermal_policy.h"):
+                       "k230_pm/k230_pm_thermal.h", "k230_pm/k230_pm_thermal_policy.h",
+                       "k230_pm/k230_pm_thermal_regulator.h"):
             path = DRIVERS / header
             (build / path.name).write_text(path.read_text())
         sources = ["tsensor/ts_hw.c", "tsensor/drv_ts.c"]

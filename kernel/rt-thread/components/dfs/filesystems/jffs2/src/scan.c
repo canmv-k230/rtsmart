@@ -68,7 +68,7 @@
 static uint32_t pseudo_random;
 
 static int jffs2_scan_eraseblock (struct jffs2_sb_info *c, struct jffs2_eraseblock *jeb,
-				  unsigned char *buf, uint32_t buf_size);
+				  unsigned char *buf, uint32_t buf_size, uint32_t *nr_nodes);
 
 /* These helper functions _must_ increase ofs and also do the dirty/used space accounting. 
  * Returning an error will abort the mount - bad checksums etc. should just mark the space
@@ -107,7 +107,7 @@ static inline uint32_t EMPTY_SCAN_SIZE(uint32_t sector_size) {
 int jffs2_scan_medium(struct jffs2_sb_info *c)
 {
 	int i, ret;
-	uint32_t empty_blocks = 0, bad_blocks = 0;
+	uint32_t empty_blocks = 0, bad_blocks = 0, begun_blocks = 0, nr_nodes = 0;
 	unsigned char *flashbuf = NULL;
 	uint32_t buf_size = 0;
 #ifndef __ECOS
@@ -148,7 +148,7 @@ int jffs2_scan_medium(struct jffs2_sb_info *c)
 	for (i=0; i<c->nr_blocks; i++) {
 		struct jffs2_eraseblock *jeb = &c->blocks[i];
 
-		ret = jffs2_scan_eraseblock(c, jeb, buf_size?flashbuf:(flashbuf+jeb->offset), buf_size);
+		ret = jffs2_scan_eraseblock(c, jeb, buf_size?flashbuf:(flashbuf+jeb->offset), buf_size, &nr_nodes);
 
 		if (ret < 0)
 			goto out;
@@ -226,6 +226,8 @@ int jffs2_scan_medium(struct jffs2_sb_info *c)
 		case BLK_STATE_ALLDIRTY:
 			/* Nothing valid - not even a clean marker. Needs erasing. */
                         /* For now we just put it on the erasing list. We'll start the erases later */
+			if (jeb->free_size >= c->sector_size - PAD(c->cleanmarker_size))
+				begun_blocks++;	/* Erased but for the place of the cleanmarker */
 			D1(printk(KERN_NOTICE "JFFS2: Erase block at 0x%08x is not formatted. It will be erased\n", jeb->offset));
                         list_add(&jeb->list, &c->erase_pending_list);
 			c->nr_erasing_blocks++;
@@ -269,7 +271,13 @@ int jffs2_scan_medium(struct jffs2_sb_info *c)
 	}
 #endif
 	if (c->nr_erasing_blocks) {
-		if (!c->used_size && !c->unchecked_size &&
+		/* Obsolete nodes count too. The mount leaves blocks to be erased, so
+		 * after a power cut in the first write to a formatted flash there may
+		 * be neither a cleanmarker nor a valid node. And if it was cut during the
+		 * first cleanmarker, one block of the empty flash has a part of that. */
+		if (begun_blocks == 1)
+			empty_blocks++;
+		if (!nr_nodes &&
 		    ((c->nr_free_blocks+empty_blocks+bad_blocks)!= c->nr_blocks || bad_blocks == c->nr_blocks)) {
 			printk(KERN_NOTICE "Cowardly refusing to erase blocks on filesystem with no valid JFFS2 nodes\n");
 			printk(KERN_NOTICE "empty_blocks %d, bad_blocks %d, c->nr_blocks %d\n",empty_blocks,bad_blocks,c->nr_blocks);
@@ -311,7 +319,7 @@ static int jffs2_fill_scan_buf (struct jffs2_sb_info *c, unsigned char *buf,
 }
 
 static int jffs2_scan_eraseblock (struct jffs2_sb_info *c, struct jffs2_eraseblock *jeb,
-				  unsigned char *buf, uint32_t buf_size) {
+				  unsigned char *buf, uint32_t buf_size, uint32_t *nr_nodes) {
 	struct jffs2_unknown_node *node;
 	struct jffs2_unknown_node crcnode;
 	uint32_t ofs, prevofs, max_ofs;
@@ -542,6 +550,8 @@ scan_more:
 			ofs += 4;
 			continue;
 		}
+
+		(*nr_nodes)++;
 
 		if (!(je16_to_cpu(node->nodetype) & JFFS2_NODE_ACCURATE)) {
 			/* Wheee. This is an obsoleted node */

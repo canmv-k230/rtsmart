@@ -17,6 +17,266 @@
 
 #include "dfs_ramfs.h"
 
+/* Guards the files of every ramfs. The functions named _locked are called with it. */
+static struct rt_mutex ramfs_mutex;
+
+static void ramfs_lock(void)
+{
+    rt_mutex_take(&ramfs_mutex, RT_WAITING_FOREVER);
+}
+
+static void ramfs_unlock(void)
+{
+    rt_mutex_release(&ramfs_mutex);
+}
+
+/* The name in a path: there are no folders, so all of it but the leading '/'. */
+static const char *_file_name(const char *path)
+{
+    while (*path == '/')
+        path ++;
+
+    return path;
+}
+
+static struct ramfs_dirent *_find_locked(struct dfs_ramfs *ramfs, const char *path)
+{
+    const char *name = _file_name(path);
+    struct ramfs_dirent *dirent;
+
+    if (! *name) /* is root directory */
+        return &(ramfs->root);
+
+    for (dirent = rt_list_entry(ramfs->root.list.next, struct ramfs_dirent, list);
+         dirent != &(ramfs->root);
+         dirent = rt_list_entry(dirent->list.next, struct ramfs_dirent, list))
+    {
+        if (rt_strcmp(dirent->name, name) == 0)
+            return dirent;
+    }
+
+    /* not found */
+    return NULL;
+}
+
+/*
+ * File operations
+ */
+
+static void *_realloc_locked(struct dfs_memfile *content, rt_size_t size)
+{
+    struct dfs_ramfs *ramfs = rt_container_of(content, struct ramfs_dirent, content)->fs;
+
+    return rt_memheap_realloc(&(ramfs->memheap), content->data, size);
+}
+
+static int _create_locked(struct dfs_ramfs *ramfs, const char *path, struct ramfs_dirent **created)
+{
+    const char *name = _file_name(path);
+    struct ramfs_dirent *dirent;
+
+    if (rt_strlen(name) >= RAMFS_NAME_MAX)
+        return -ENAMETOOLONG;
+
+    dirent = (struct ramfs_dirent *)rt_memheap_alloc(&(ramfs->memheap), sizeof(struct ramfs_dirent));
+    if (dirent == NULL)
+        return -ENOMEM;
+
+    rt_memset(dirent, 0, sizeof(struct ramfs_dirent));
+    strcpy(dirent->name, name);
+    rt_list_init(&(dirent->list));
+    dirent->fs = ramfs;
+    dirent->content.realloc = _realloc_locked;
+
+    /* add to the root directory */
+    rt_list_insert_after(&(ramfs->root.list), &(dirent->list));
+    *created = dirent;
+
+    return 0;
+}
+
+int dfs_ramfs_open(struct dfs_fd *file)
+{
+    struct dfs_ramfs *ramfs;
+    struct ramfs_dirent *dirent;
+    int result = 0;
+
+    RT_ASSERT(file->fnode->ref_count > 0);
+    if (file->fnode->ref_count > 1)
+    {
+        result = dfs_open_again(file);
+        if (result < 0)
+            return result;
+        dirent = (struct ramfs_dirent *)file->fnode->data;
+        ramfs_lock();
+        dfs_memfile_open(file, &dirent->content);
+        ramfs_unlock();
+        return 0;
+    }
+
+    ramfs = (struct dfs_ramfs *)file->fnode->fs->data;
+    RT_ASSERT(ramfs != NULL);
+
+    ramfs_lock();
+    dirent = _find_locked(ramfs, file->fnode->path);
+    if (file->flags & O_DIRECTORY)
+    {
+        /* The root is the only directory. */
+        if (file->flags & O_CREAT)
+            result = (dirent != NULL) ? -EEXIST : -ENOSPC;
+        else if (dirent == NULL)
+            result = -ENOENT;
+        else if (dirent != &(ramfs->root))
+            result = -ENOTDIR;
+        else if ((file->flags & O_ACCMODE) != O_RDONLY)
+            result = -EISDIR;
+        file->fnode->type = FT_DIRECTORY;
+    }
+    else
+    {
+        if (dirent == &(ramfs->root))
+            result = -ENOENT;
+        else if (dirent == NULL)
+        {
+            if (file->flags & O_CREAT)
+                result = _create_locked(ramfs, file->fnode->path, &dirent);
+            else
+                result = -ENOENT;
+        }
+        else if ((file->flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
+            result = -EEXIST;
+        file->fnode->type = FT_REGULAR;
+    }
+
+    if (result == 0)
+    {
+        dirent->opens ++;
+        file->fnode->data = dirent;
+        dfs_memfile_open(file, &dirent->content);
+    }
+    ramfs_unlock();
+
+    return result;
+}
+
+int dfs_ramfs_close(struct dfs_fd *file)
+{
+    struct ramfs_dirent *dirent;
+
+    if (file->fnode->type == FT_DIRECTORY)
+        dfs_name_list_free(file);
+
+    RT_ASSERT(file->fnode->ref_count > 0);
+    if (file->fnode->ref_count > 1)
+    {
+        return 0;
+    }
+
+    dirent = (struct ramfs_dirent *)file->fnode->data;
+    if (dirent != NULL)
+    {
+        ramfs_lock();
+        dirent->opens --;
+        ramfs_unlock();
+    }
+    file->fnode->data = NULL;
+
+    return RT_EOK;
+}
+
+int dfs_ramfs_ioctl(struct dfs_fd *file, int cmd, void *args)
+{
+    struct ramfs_dirent *dirent = (struct ramfs_dirent *)file->fnode->data;
+    int result;
+
+    if (cmd != RT_FIOFTRUNCATE)
+        return -EIO;
+    if (args == NULL || file->fnode->type != FT_REGULAR)
+        return -EINVAL;
+    if ((file->flags & O_ACCMODE) == O_RDONLY)
+        return -EBADF;
+
+    ramfs_lock();
+    result = dfs_memfile_truncate(file, &dirent->content, *(off_t *)args);
+    ramfs_unlock();
+
+    return result;
+}
+
+int dfs_ramfs_read(struct dfs_fd *file, void *buf, size_t count)
+{
+    struct ramfs_dirent *dirent = (struct ramfs_dirent *)file->fnode->data;
+    int result;
+
+    RT_ASSERT(dirent != NULL);
+    if (file->fnode->type == FT_DIRECTORY || dirent == &(dirent->fs->root))
+        return -EISDIR;
+
+    ramfs_lock();
+    result = dfs_memfile_read(file, &dirent->content, buf, count);
+    ramfs_unlock();
+
+    return result;
+}
+
+int dfs_ramfs_write(struct dfs_fd *fd, const void *buf, size_t count)
+{
+    struct ramfs_dirent *dirent = (struct ramfs_dirent *)fd->fnode->data;
+    int result;
+
+    RT_ASSERT(dirent != NULL);
+    if (fd->fnode->type == FT_DIRECTORY || dirent == &(dirent->fs->root))
+        return -EISDIR;
+
+    ramfs_lock();
+    result = dfs_memfile_write(fd, &dirent->content, buf, count);
+    ramfs_unlock();
+
+    return result;
+}
+
+static void _copy_names(struct dfs_fd *file, struct dfs_name_list *names)
+{
+    struct ramfs_dirent *dir = (struct ramfs_dirent *)file->fnode->data;
+    rt_list_t *list;
+
+    ramfs_lock();
+    rt_list_for_each(list, &dir->list)
+    {
+        dfs_name_list_add(names, rt_list_entry(list, struct ramfs_dirent, list)->name, DT_REG);
+    }
+    ramfs_unlock();
+}
+
+int dfs_ramfs_getdents(struct dfs_fd *file,
+                       struct dirent *dirp,
+                       uint32_t    count)
+{
+    struct ramfs_dirent *dirent = (struct ramfs_dirent *)file->fnode->data;
+
+    /* The root is the only directory. */
+    if (dirent != &(dirent->fs->root))
+        return -EINVAL;
+
+    return dfs_name_list_getdents(file, dirp, count, _copy_names);
+}
+
+static const struct dfs_file_ops _ram_fops =
+{
+    dfs_ramfs_open,
+    dfs_ramfs_close,
+    dfs_ramfs_ioctl,
+    dfs_ramfs_read,
+    dfs_ramfs_write,
+    dfs_flush_none,
+    dfs_seek_any,
+    dfs_ramfs_getdents,
+};
+
+/*
+ * File system operations
+ */
+
 int dfs_ramfs_mount(struct dfs_filesystem *fs,
                     unsigned long          rwflag,
                     const void            *data)
@@ -34,9 +294,26 @@ int dfs_ramfs_mount(struct dfs_filesystem *fs,
 
 int dfs_ramfs_unmount(struct dfs_filesystem *fs)
 {
-    fs->data = NULL;
+    struct dfs_ramfs *ramfs = (struct dfs_ramfs *)fs->data;
+    struct ramfs_dirent *dirent;
+    int result = RT_EOK;
 
-    return RT_EOK;
+    ramfs_lock();
+    if (ramfs->root.opens != 0)
+        result = -EBUSY;
+    for (dirent = rt_list_entry(ramfs->root.list.next, struct ramfs_dirent, list);
+         dirent != &(ramfs->root);
+         dirent = rt_list_entry(dirent->list.next, struct ramfs_dirent, list))
+    {
+        if (dirent->opens != 0)
+            result = -EBUSY;
+    }
+    ramfs_unlock();
+
+    if (result == RT_EOK)
+        fs->data = NULL;
+
+    return result;
 }
 
 int dfs_ramfs_statfs(struct dfs_filesystem *fs, struct statfs *buf)
@@ -54,375 +331,104 @@ int dfs_ramfs_statfs(struct dfs_filesystem *fs, struct statfs *buf)
     return RT_EOK;
 }
 
-int dfs_ramfs_ioctl(struct dfs_fd *file, int cmd, void *args)
+int dfs_ramfs_unlink(struct dfs_filesystem *fs, const char *path)
 {
-    return -EIO;
-}
-
-struct ramfs_dirent *dfs_ramfs_lookup(struct dfs_ramfs *ramfs,
-                                      const char       *path,
-                                      rt_size_t        *size)
-{
-    const char *subpath;
-    struct ramfs_dirent *dirent;
-
-    subpath = path;
-    while (*subpath == '/' && *subpath)
-        subpath ++;
-    if (! *subpath) /* is root directory */
-    {
-        *size = 0;
-
-        return &(ramfs->root);
-    }
-
-    for (dirent = rt_list_entry(ramfs->root.list.next, struct ramfs_dirent, list);
-         dirent != &(ramfs->root);
-         dirent = rt_list_entry(dirent->list.next, struct ramfs_dirent, list))
-    {
-        if (rt_strcmp(dirent->name, subpath) == 0)
-        {
-            *size = dirent->size;
-
-            return dirent;
-        }
-    }
-
-    /* not found */
-    return NULL;
-}
-
-int dfs_ramfs_read(struct dfs_fd *file, void *buf, size_t count)
-{
-    rt_size_t length;
-    struct ramfs_dirent *dirent;
-
-    dirent = (struct ramfs_dirent *)file->fnode->data;
-    RT_ASSERT(dirent != NULL);
-
-    if (count < file->fnode->size - file->pos)
-        length = count;
-    else
-        length = file->fnode->size - file->pos;
-
-    if (length > 0)
-        memcpy(buf, &(dirent->data[file->pos]), length);
-
-    /* update file current position */
-    file->pos += length;
-
-    return length;
-}
-
-int dfs_ramfs_write(struct dfs_fd *fd, const void *buf, size_t count)
-{
-    struct ramfs_dirent *dirent;
-    struct dfs_ramfs *ramfs;
-
-    dirent = (struct ramfs_dirent *)fd->fnode->data;
-    RT_ASSERT(dirent != NULL);
-
-    ramfs = dirent->fs;
-    RT_ASSERT(ramfs != NULL);
-
-    if (count + fd->pos > fd->fnode->size)
-    {
-        rt_uint8_t *ptr;
-        ptr = rt_memheap_realloc(&(ramfs->memheap), dirent->data, fd->pos + count);
-        if (ptr == NULL)
-        {
-            rt_set_errno(-ENOMEM);
-
-            return 0;
-        }
-
-        /* update dirent and file size */
-        dirent->data = ptr;
-        dirent->size = fd->pos + count;
-        fd->fnode->size = dirent->size;
-    }
-
-    if (count > 0)
-        memcpy(dirent->data + fd->pos, buf, count);
-
-    /* update file current position */
-    fd->pos += count;
-
-    return count;
-}
-
-int dfs_ramfs_lseek(struct dfs_fd *file, off_t offset)
-{
-    if (offset <= (off_t)file->fnode->size)
-    {
-        file->pos = offset;
-
-        return file->pos;
-    }
-
-    return -EIO;
-}
-
-int dfs_ramfs_close(struct dfs_fd *file)
-{
-    RT_ASSERT(file->fnode->ref_count > 0);
-    if (file->fnode->ref_count > 1)
-    {
-        return 0;
-    }
-
-    file->fnode->data = NULL;
-
-    return RT_EOK;
-}
-
-int dfs_ramfs_open(struct dfs_fd *file)
-{
-    rt_size_t size;
     struct dfs_ramfs *ramfs;
     struct ramfs_dirent *dirent;
-    struct dfs_filesystem *fs;
-
-    RT_ASSERT(file->fnode->ref_count > 0);
-    if (file->fnode->ref_count > 1)
-    {
-        if (file->fnode->type == FT_DIRECTORY
-                && !(file->flags & O_DIRECTORY))
-        {
-            return -ENOENT;
-        }
-        file->pos = 0;
-        return 0;
-    }
-
-    fs = file->fnode->fs;
+    int result = RT_EOK;
 
     ramfs = (struct dfs_ramfs *)fs->data;
     RT_ASSERT(ramfs != NULL);
 
-    if (file->flags & O_DIRECTORY)
-    {
-        if (file->flags & O_CREAT)
-        {
-            return -ENOSPC;
-        }
-
-        /* open directory */
-        dirent = dfs_ramfs_lookup(ramfs, file->fnode->path, &size);
-        if (dirent == NULL)
-            return -ENOENT;
-        if (dirent == &(ramfs->root)) /* it's root directory */
-        {
-            if (!(file->flags & O_DIRECTORY))
-            {
-                return -ENOENT;
-            }
-        }
-        file->fnode->type = FT_DIRECTORY;
-    }
+    ramfs_lock();
+    dirent = _find_locked(ramfs, path);
+    if (dirent == NULL)
+        result = -ENOENT;
+    else if (dirent == &(ramfs->root) || dirent->opens != 0)
+        result = -EBUSY;
     else
     {
-        dirent = dfs_ramfs_lookup(ramfs, file->fnode->path, &size);
-        if (dirent == &(ramfs->root)) /* it's root directory */
-        {
-            return -ENOENT;
-        }
-
-        if (dirent == NULL)
-        {
-            if (file->flags & O_CREAT || file->flags & O_WRONLY)
-            {
-                char *name_ptr;
-
-                /* create a file entry */
-                dirent = (struct ramfs_dirent *)
-                         rt_memheap_alloc(&(ramfs->memheap),
-                                          sizeof(struct ramfs_dirent));
-                if (dirent == NULL)
-                {
-                    return -ENOMEM;
-                }
-
-                /* remove '/' separator */
-                name_ptr = file->fnode->path;
-                while (*name_ptr == '/' && *name_ptr)
-                {
-                    name_ptr++;
-                }
-                strncpy(dirent->name, name_ptr, RAMFS_NAME_MAX);
-
-                rt_list_init(&(dirent->list));
-                dirent->data = NULL;
-                dirent->size = 0;
-                dirent->fs = ramfs;
-                file->fnode->type = FT_DIRECTORY;
-
-                /* add to the root directory */
-                rt_list_insert_after(&(ramfs->root.list), &(dirent->list));
-            }
-            else
-                return -ENOENT;
-        }
-
-        /* Creates a new file.
-         * If the file is existing, it is truncated and overwritten.
-         */
-        if (file->flags & O_TRUNC)
-        {
-            dirent->size = 0;
-            if (dirent->data != NULL)
-            {
-                rt_memheap_free(dirent->data);
-                dirent->data = NULL;
-            }
-        }
+        rt_list_remove(&(dirent->list));
+        dfs_memfile_resize(&dirent->content, 0);
+        rt_memheap_free(dirent);
     }
+    ramfs_unlock();
 
-    file->fnode->data = dirent;
-    file->fnode->size = dirent->size;
-    if (file->flags & O_APPEND)
-    {
-        file->pos = file->fnode->size;
-    }
-    else
-    {
-        file->pos = 0;
-    }
-
-    return 0;
+    return result;
 }
 
 int dfs_ramfs_stat(struct dfs_filesystem *fs,
                    const char            *path,
                    struct stat           *st)
 {
-    rt_size_t size;
     struct ramfs_dirent *dirent;
     struct dfs_ramfs *ramfs;
 
     ramfs = (struct dfs_ramfs *)fs->data;
-    dirent = dfs_ramfs_lookup(ramfs, path, &size);
 
+    ramfs_lock();
+    dirent = _find_locked(ramfs, path);
     if (dirent == NULL)
+    {
+        ramfs_unlock();
         return -ENOENT;
+    }
 
-    st->st_dev = 0;
-    st->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH |
-                  S_IWUSR | S_IWGRP | S_IWOTH;
-
-    st->st_size = dirent->size;
-    st->st_mtime = 0;
+    dfs_stat_fill(st, dirent == &(ramfs->root) ? S_IFDIR : S_IFREG, dirent->content.size);
+    ramfs_unlock();
 
     return RT_EOK;
 }
 
-int dfs_ramfs_getdents(struct dfs_fd *file,
-                       struct dirent *dirp,
-                       uint32_t    count)
+/* @open: or an open file is busy. */
+static int _rename(struct dfs_filesystem *fs, const char *oldpath,
+                   const char *newpath, rt_bool_t open)
 {
-    rt_size_t index, end;
-    struct dirent *d;
     struct ramfs_dirent *dirent;
     struct dfs_ramfs *ramfs;
-
-    dirent = (struct ramfs_dirent *)file->fnode->data;
-
-    ramfs  = dirent->fs;
-    RT_ASSERT(ramfs != RT_NULL);
-
-    if (dirent != &(ramfs->root))
-        return -EINVAL;
-
-    /* make integer count */
-    count = (count / sizeof(struct dirent));
-    if (count == 0)
-        return -EINVAL;
-
-    end = file->pos + count;
-    index = 0;
-    count = 0;
-    for (dirent = rt_list_entry(dirent->list.next, struct ramfs_dirent, list);
-         dirent != &(ramfs->root) && index < end;
-         dirent = rt_list_entry(dirent->list.next, struct ramfs_dirent, list))
-    {
-        if (index >= (rt_size_t)file->pos)
-        {
-            d = dirp + count;
-            d->d_type = DT_REG;
-            d->d_namlen = RT_NAME_MAX;
-            d->d_reclen = (rt_uint16_t)sizeof(struct dirent);
-            rt_strncpy(d->d_name, dirent->name, RAMFS_NAME_MAX);
-
-            count += 1;
-            file->pos += 1;
-        }
-        index += 1;
-    }
-
-    return count * sizeof(struct dirent);
-}
-
-int dfs_ramfs_unlink(struct dfs_filesystem *fs, const char *path)
-{
-    rt_size_t size;
-    struct dfs_ramfs *ramfs;
-    struct ramfs_dirent *dirent;
+    int result = RT_EOK;
 
     ramfs = (struct dfs_ramfs *)fs->data;
     RT_ASSERT(ramfs != NULL);
 
-    dirent = dfs_ramfs_lookup(ramfs, path, &size);
+    /* The mount point itself: DFS has no path below it. */
+    if (oldpath == NULL || newpath == NULL)
+        return -EBUSY;
+
+    ramfs_lock();
+    dirent = _find_locked(ramfs, oldpath);
     if (dirent == NULL)
-        return -ENOENT;
+        result = -ENOENT;
+    else if (dirent == &(ramfs->root) || (dirent->opens != 0 && !open))
+        result = -EBUSY;
+    else if (_find_locked(ramfs, newpath) != NULL)
+        result = -EEXIST;
+    else if (rt_strlen(_file_name(newpath)) >= RAMFS_NAME_MAX)
+        result = -ENAMETOOLONG;
+    else
+        strcpy(dirent->name, _file_name(newpath));
+    ramfs_unlock();
 
-    rt_list_remove(&(dirent->list));
-    if (dirent->data != NULL)
-        rt_memheap_free(dirent->data);
-    rt_memheap_free(dirent);
-
-    return RT_EOK;
+    return result;
 }
 
 int dfs_ramfs_rename(struct dfs_filesystem *fs,
                      const char            *oldpath,
                      const char            *newpath)
 {
-    struct ramfs_dirent *dirent;
-    struct dfs_ramfs *ramfs;
-    rt_size_t size;
-
-    ramfs = (struct dfs_ramfs *)fs->data;
-    RT_ASSERT(ramfs != NULL);
-
-    dirent = dfs_ramfs_lookup(ramfs, newpath, &size);
-    if (dirent != NULL)
-        return -EEXIST;
-
-    dirent = dfs_ramfs_lookup(ramfs, oldpath, &size);
-    if (dirent == NULL)
-        return -ENOENT;
-
-    strncpy(dirent->name, newpath, RAMFS_NAME_MAX);
-
-    return RT_EOK;
+    return _rename(fs, oldpath, newpath, RT_FALSE);
 }
 
-static const struct dfs_file_ops _ram_fops =
+static int dfs_ramfs_rename_open(struct dfs_filesystem *fs, struct dfs_fnode *fnode,
+                                 const char *newpath)
 {
-    dfs_ramfs_open,
-    dfs_ramfs_close,
-    dfs_ramfs_ioctl,
-    dfs_ramfs_read,
-    dfs_ramfs_write,
-    NULL, /* flush */
-    dfs_ramfs_lseek,
-    dfs_ramfs_getdents,
-};
+    return _rename(fs, fnode->path, newpath, RT_TRUE);
+}
 
 static const struct dfs_filesystem_ops _ramfs =
 {
     "ram",
-    DFS_FS_FLAG_DEFAULT,
+    DFS_FS_FLAG_DEFAULT | DFS_FS_FLAG_LSEEK_POS,
     &_ram_fops,
 
     dfs_ramfs_mount,
@@ -433,10 +439,13 @@ static const struct dfs_filesystem_ops _ramfs =
     dfs_ramfs_unlink,
     dfs_ramfs_stat,
     dfs_ramfs_rename,
+    dfs_ramfs_rename_open,
 };
 
 int dfs_ramfs_init(void)
 {
+    rt_mutex_init(&ramfs_mutex, "ramfs", RT_IPC_FLAG_PRIO);
+
     /* register ram file system */
     dfs_register(&_ramfs);
 
@@ -460,17 +469,19 @@ struct dfs_ramfs *dfs_ramfs_create(rt_uint8_t *pool, rt_size_t size)
     result = rt_memheap_init(&ramfs->memheap, "ramfs", data_ptr, size);
     if (result != RT_EOK)
         return NULL;
-    /* detach this memheap object from the system */
+    /* Detach this memheap and its lock from the system: the pool belongs to
+     * the caller, who may free it after the unmount. */
     rt_object_detach((rt_object_t) & (ramfs->memheap));
+    rt_object_detach((rt_object_t) & (ramfs->memheap.lock));
 
     /* initialize ramfs object */
     ramfs->magic = RAMFS_MAGIC;
     ramfs->memheap.parent.type = RT_Object_Class_MemHeap | RT_Object_Class_Static;
+    ramfs->memheap.lock.parent.parent.type = RT_Object_Class_Semaphore | RT_Object_Class_Static;
 
     /* initialize root directory */
     memset(&(ramfs->root), 0x00, sizeof(ramfs->root));
     rt_list_init(&(ramfs->root.list));
-    ramfs->root.size = 0;
     strcpy(ramfs->root.name, ".");
     ramfs->root.fs = ramfs;
 

@@ -273,10 +273,8 @@ int uffs_close(int fd)
 		uffs_set_error(-uffs_GetObjectErr(obj));
 		ret = -1;
 	}
-	else {
-		uffs_PutObject(obj);
-		ret = 0;
-	}
+	/* Closed also with an error, which is that not all could be written. */
+	uffs_PutObject(obj);
 
 	uffs_GlobalFsLockUnlock();
 

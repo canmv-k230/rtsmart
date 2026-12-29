@@ -12,6 +12,7 @@
 #include <rthw.h>
 #include <rtthread.h>
 #include <dfs_posix.h>
+#include <sys/wait.h>
 
 #include "lwp.h"
 #include "lwp_pid.h"
@@ -353,6 +354,20 @@ out:
     return lwp;
 }
 
+/* Caller has the interrupts off. Whoever waits for a child of @parent looks at
+ * all of them again. */
+static void lwp_wake_waiters(struct rt_lwp *parent)
+{
+    while (!rt_list_isempty(&parent->wait_list))
+    {
+        struct rt_thread *thread =
+            rt_list_entry(parent->wait_list.next, struct rt_thread, tlist);
+
+        thread->error = RT_EOK;
+        rt_thread_resume(thread);
+    }
+}
+
 void lwp_free(struct rt_lwp* lwp)
 {
     rt_base_t level;
@@ -463,14 +478,7 @@ void lwp_free(struct rt_lwp* lwp)
     {
         if (lwp->parent)
         {
-            struct rt_thread *thread;
-            if (!rt_list_isempty(&lwp->wait_list))
-            {
-                thread = rt_list_entry(lwp->wait_list.next, struct rt_thread, tlist);
-                thread->error = RT_EOK;
-                thread->msg_ret = (void*)(rt_size_t)lwp->lwp_ret;
-                rt_thread_resume(thread);
-            }
+            lwp_wake_waiters(lwp->parent);
             /* Retain the completed child until waitpid reaps it, including
              * when the parent starts waiting after cleanup has finished. */
             rt_hw_interrupt_enable(level);
@@ -610,72 +618,93 @@ int lwp_getpid(void)
     return ((struct rt_lwp *)self->lwp)->pid;
 }
 
+/* Whether waitpid(@pid) of @self means the child @lwp */
+static int lwp_wait_match(struct rt_lwp *self, struct rt_lwp *lwp, pid_t pid)
+{
+    if (pid > 0)
+        return lwp->pid == pid;
+    if (pid == -1)
+        return 1;
+    return lwp->__pgrp == (pid == 0 ? self->__pgrp : -pid);
+}
+
+/* The pid of a child that ended, which the caller has to pass to
+ * lwp_waitpid_finalize(), 0 with WNOHANG if none has, or -errno. */
 pid_t lwp_waitpid_prepare(pid_t pid, int *status, int options)
 {
-    pid_t ret = -1;
+    pid_t ret;
     rt_base_t level;
-    struct rt_thread *thread;
     struct rt_lwp *lwp;
-    struct rt_lwp *lwp_self;
+    struct rt_thread *thread = rt_thread_self();
+    struct rt_lwp *lwp_self = (struct rt_lwp *)thread->lwp;
 
-    level = rt_hw_interrupt_disable();
-    lwp = lwp_from_pid(pid);
-    if (!lwp)
+    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE))
     {
-        goto quit;
+        return -EINVAL;
     }
-
-    lwp_self = (struct rt_lwp *)rt_thread_self()->lwp;
     if (!lwp_self)
     {
-        goto quit;
+        return -ECHILD;
     }
-    if (lwp->parent != lwp_self)
-    {
-        goto quit;
-    }
-    if (lwp->wait_in_progress || !rt_list_isempty(&lwp->wait_list))
-    {
-        goto quit;
-    }
-    lwp->wait_in_progress = 1;
 
-    if (lwp->finish)
+    level = rt_hw_interrupt_disable();
+    while (1)
     {
-        ret = pid;
-    }
-    else
-    {
-        thread = rt_thread_self();
-        rt_thread_suspend_with_flag(thread, RT_UNINTERRUPTIBLE);
-        rt_list_insert_before(&lwp->wait_list, &(thread->tlist));
+        ret = -ECHILD;
+        for (lwp = lwp_self->first_child; lwp; lwp = lwp->sibling)
+        {
+            /* One in progress is about to be freed by another thread */
+            if (lwp->wait_in_progress || !lwp_wait_match(lwp_self, lwp, pid))
+            {
+                continue;
+            }
+            ret = 0;
+            if (lwp->finish)
+            {
+                break;
+            }
+        }
+        if (lwp)
+        {
+            lwp->wait_in_progress = 1;
+            if (status)
+            {
+                *status = lwp->lwp_ret;
+            }
+            ret = lwp->pid;
+            break;
+        }
+        if (ret != 0 || (options & WNOHANG))
+        {
+            break;
+        }
+
+        /* Until a child ends, a signal comes or this process is killed. The end
+         * of any child wakes all that wait in this process, see lwp_free(). */
+        if (thread->exit_request != LWP_EXIT_REQUEST_NONE ||
+            rt_thread_suspend_with_flag(thread, RT_INTERRUPTIBLE) != RT_EOK)
+        {
+            ret = -EINTR;
+            break;
+        }
+        thread->error = -RT_EINTR;
+        rt_list_insert_before(&lwp_self->wait_list, &(thread->tlist));
         rt_schedule();
-        if (thread->error == RT_EOK)
+        if (thread->error != RT_EOK)
         {
-            ret = pid;
+            ret = -EINTR;
+            break;
         }
     }
-
-    if (ret != -1)
-    {
-        if (status)
-        {
-            *status = lwp->lwp_ret;
-        }
-    }
-    else
-    {
-        lwp->wait_in_progress = 0;
-    }
-
-quit:
     rt_hw_interrupt_enable(level);
+
     return ret;
 }
 
 int lwp_waitpid_finalize(pid_t pid, int reap)
 {
     int ret = -1;
+    int woken = 0;
     rt_base_t level;
     struct rt_lwp *lwp;
     struct rt_lwp *lwp_self;
@@ -707,11 +736,18 @@ int lwp_waitpid_finalize(pid_t pid, int reap)
     else
     {
         lwp->wait_in_progress = 0;
+        /* Those that passed over it meanwhile, and wait for another child. */
+        lwp_wake_waiters(lwp_self);
+        woken = 1;
     }
     ret = 0;
 
 quit:
     rt_hw_interrupt_enable(level);
+    if (woken)
+    {
+        rt_schedule();
+    }
     return ret;
 }
 
@@ -720,9 +756,14 @@ pid_t waitpid(pid_t pid, int *status, int options)
     pid_t ret;
 
     ret = lwp_waitpid_prepare(pid, status, options);
-    if (ret != -1 && lwp_waitpid_finalize(ret, 1) != 0)
+    if (ret > 0 && lwp_waitpid_finalize(ret, 1) != 0)
     {
-        return -1;
+        ret = -ECHILD;
+    }
+    if (ret < 0)
+    {
+        rt_set_errno(-ret);
+        ret = -1;
     }
     return ret;
 }

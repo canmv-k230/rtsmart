@@ -11,11 +11,14 @@
 #ifndef __DFS_ELM_H__
 #define __DFS_ELM_H__
 
+#include <rtthread.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 int elm_init(void);
+int dfs_elm_format(rt_device_t dev_id, const char *type, rt_uint32_t au);
 
 #ifdef __cplusplus
 }

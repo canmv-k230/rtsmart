@@ -12,6 +12,7 @@
 #define __DFS_TMPFS_H__
 
 #include <rtthread.h>
+#include <dfs_common.h>
 
 #define TMPFS_NAME_MAX  32
 #define TMPFS_MAGIC     0x0B0B0B0B
@@ -28,8 +29,8 @@ struct tmpfs_file
     rt_list_t     subdirs;     /* file subdir list */
     rt_list_t     sibling;     /* file sibling list */
     struct tmpfs_sb *sb;       /* superblock ptr */
-    rt_uint8_t      *data;     /* file date ptr */
-    rt_size_t        size;     /* file size */
+    struct dfs_memfile content; /* file data and size */
+    rt_uint32_t      opens;    /* open fnodes, it is not deleted meanwhile */
 };
 
 
@@ -38,6 +39,7 @@ struct tmpfs_sb
     rt_uint32_t       magic;       /* TMPFS_MAGIC */
     struct tmpfs_file root;        /* root dir */
     rt_size_t         df_size;     /* df size */
+    rt_uint32_t       opens;       /* sum of the files' opens, not unmounted meanwhile */
     rt_list_t         sibling;     /* sb sibling list */
 };
 

@@ -14,6 +14,7 @@
 
 #include <rtthread.h>
 #include <rtservice.h>
+#include <dfs_common.h>
 
 #define RAMFS_NAME_MAX  32
 #define RAMFS_MAGIC     0x0A0A0A0A
@@ -24,9 +25,8 @@ struct ramfs_dirent
     struct dfs_ramfs *fs;       /* file system ref */
 
     char name[RAMFS_NAME_MAX];  /* dirent name */
-    rt_uint8_t *data;
-
-    rt_size_t size;             /* file size */
+    struct dfs_memfile content; /* file data and size */
+    rt_uint32_t opens;          /* open fnodes, it is not deleted meanwhile */
 };
 
 /**

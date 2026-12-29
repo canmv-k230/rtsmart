@@ -761,6 +761,7 @@ URET uffs_CloseObject(uffs_Object *obj)
 			if(buf == NULL) {
 				uffs_Perror(UFFS_MSG_SERIOUS, "can't get file header");
 				do_FlushObject(obj);
+				obj->err = UEIOERR;
 				uffs_ObjectDevUnLock(obj);
 				goto ext;
 			}
@@ -770,7 +771,8 @@ URET uffs_CloseObject(uffs_Object *obj)
 			uffs_BufPut(dev, buf);
 		}
 #endif
-		do_FlushObject(obj);
+		if (do_FlushObject(obj) != U_SUCC)
+			obj->err = UEIOERR;
 	}
 
 	uffs_ObjectDevUnLock(obj);

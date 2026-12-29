@@ -54,6 +54,13 @@
  * A flag here, not a new dfs_file_ops member, keeps driver ops (prebuilt MPP
  * libraries) unchanged. */
 #define DFS_FS_FLAG_LSEEK_POS   0x02
+/* The filesystem's stat reads the size on the disk, which is only brought up
+ * to date by fsync and close: stat() of an open file takes fnode->size. */
+#define DFS_FS_FLAG_OPEN_SIZE   0x04
+/* The filesystem does not delete or replace a file that nobody may write to
+ * (FAT). Elsewhere that depends on the folder only: for an open file, this is
+ * refused at once instead of at the last close, where nobody would see it. */
+#define DFS_FS_FLAG_KEEP_RDONLY 0x08
 
 /* File types */
 #define FT_REGULAR               0   /* regular file */

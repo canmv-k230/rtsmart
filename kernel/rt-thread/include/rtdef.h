@@ -1130,6 +1130,8 @@ enum rt_device_class_type
 #define RT_DEVICE_CTRL_BLK_ERASE        0x42            /**< erase block on block device */
 #define RT_DEVICE_CTRL_BLK_AUTOREFRESH  0x43            /**< block device : enter/exit auto refresh mode */
 #define RT_DEVICE_CTRL_BLK_PARTITION    0X44            /**< get block device partition */
+#define RT_DEVICE_CTRL_BLK_PART_ATTACH  0x45            /**< whole disk: add the device of a new partition */
+#define RT_DEVICE_CTRL_BLK_PART_DETACH  0x46            /**< whole disk: remove the device of a partition */
 /* net interface device*/
 #define RT_DEVICE_CTRL_NETIF_GETMAC     0x40            /**< get mac address */
 
@@ -1292,6 +1294,19 @@ struct rt_device_blk_geometry
     rt_uint64_t sector_count;                           /**< count of sectors */
     rt_uint32_t bytes_per_sector;                       /**< number of bytes per sector */
     rt_uint32_t block_size;                             /**< number of bytes to erase one block */
+};
+
+/**
+ * partition of a disk, for RT_DEVICE_CTRL_BLK_PART_ATTACH and _DETACH. Partition
+ * n of the disk sd0 is the device sd0<n>. Drivers may ignore commands they do not
+ * know, look for that device to tell whether it worked.
+ */
+struct rt_device_blk_partition
+{
+    rt_uint32_t index;                                  /**< number in the partition table, all _DETACH needs */
+    rt_uint32_t type;                                   /**< type in the partition table */
+    rt_uint32_t sector_begin;                           /**< first sector */
+    rt_uint32_t sector_count;                           /**< count of sectors */
 };
 
 /**

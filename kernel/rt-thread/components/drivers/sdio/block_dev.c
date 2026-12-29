@@ -25,6 +25,22 @@
 
 static rt_list_t blk_devices = RT_LIST_OBJECT_INIT(blk_devices);
 
+/* Devices that were removed, for the next ones with their names. They are not
+ * freed: a thread that found one by its name before can still be about to open
+ * it, and nothing tells when. It gets -RT_EBUSY, or the new device. */
+static rt_list_t blk_retired = RT_LIST_OBJECT_INIT(blk_retired);
+
+/* Held while the devices of a card are added or removed: the card detect thread
+ * does that for whole cards, fdisk and the first boot for single partitions.
+ * Taken before the lock of dfs and before the lock of a partition. */
+static struct rt_mutex blk_devices_lock;
+
+static int mmcsd_blk_lock_init(void)
+{
+    return rt_mutex_init(&blk_devices_lock, "sd_blk", RT_IPC_FLAG_PRIO);
+}
+INIT_PREV_EXPORT(mmcsd_blk_lock_init);
+
 #define BLK_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MMCSD_ERASE_TIMEOUT_MS 30000U
 
@@ -41,6 +57,7 @@ static rt_uint32_t mmcsd_geometry_block_size(const struct rt_mmcsd_card *card)
 struct mmcsd_blk_device
 {
     struct rt_mmcsd_card *card;
+    rt_bool_t is_whole;
     rt_bool_t removing;
     rt_bool_t opened;
     rt_list_t list;
@@ -423,6 +440,9 @@ static rt_err_t rt_mmcsd_close(rt_device_t dev)
     return RT_EOK;
 }
 
+static rt_err_t mmcsd_blk_part_attach(rt_device_t disk, const struct rt_device_blk_partition *arg);
+static rt_err_t mmcsd_blk_part_detach(rt_device_t disk, const struct rt_device_blk_partition *arg);
+
 static rt_err_t rt_mmcsd_control(rt_device_t dev, int cmd, void *args)
 {
     struct mmcsd_blk_device *blk_dev = (struct mmcsd_blk_device *)dev->user_data;
@@ -434,6 +454,10 @@ static rt_err_t rt_mmcsd_control(rt_device_t dev, int cmd, void *args)
     case RT_DEVICE_CTRL_BLK_PARTITION:
         rt_memcpy(args, &blk_dev->part, sizeof(struct dfs_partition));
         break;
+    case RT_DEVICE_CTRL_BLK_PART_ATTACH:
+        return mmcsd_blk_part_attach(dev, args);
+    case RT_DEVICE_CTRL_BLK_PART_DETACH:
+        return mmcsd_blk_part_detach(dev, args);
     case RT_DEVICE_CTRL_BLK_SYNC:
         if (blk_dev && blk_dev->card && blk_dev->card->card_type == CARD_TYPE_MMC)
         {
@@ -645,31 +669,87 @@ const static struct rt_device_ops mmcsd_blk_ops =
 };
 #endif
 
-rt_int32_t gpt_device_probe(struct rt_mmcsd_card *card)
+/* Called with blk_devices_lock held. A device for the name, with its lock, that
+ * nobody can open yet if there was one before. */
+static struct mmcsd_blk_device *mmcsd_blk_alloc(const char *dname, const char *sname)
 {
-    rt_int32_t err = RT_EOK;
-    rt_uint8_t i, status;
-    char dname[10];
-    char sname[16];
-    struct mmcsd_blk_device *blk_dev = RT_NULL;
+    struct mmcsd_blk_device *blk_dev;
+    rt_list_t *l;
+
+    for (l = (&blk_retired)->next; l != &blk_retired; l = l->next)
+    {
+        blk_dev = rt_list_entry(l, struct mmcsd_blk_device, list);
+        if (rt_strncmp(blk_dev->dev.parent.name, dname, RT_NAME_MAX) == 0)
+        {
+            rt_list_remove(&blk_dev->list);
+            return blk_dev;
+        }
+    }
 
     blk_dev = rt_calloc(1, sizeof(struct mmcsd_blk_device));
     if (!blk_dev)
     {
         LOG_E("mmcsd:malloc memory failed!");
-        return -1;
+        return RT_NULL;
     }
+    blk_dev->part.lock = rt_sem_create(sname, 1, RT_IPC_FLAG_FIFO);
+    if (!blk_dev->part.lock)
+    {
+        rt_free(blk_dev);
+        return RT_NULL;
+    }
+
+    return blk_dev;
+}
+
+/* Called with blk_devices_lock held, but not the lock of the partition. Nobody
+ * has the device open, and removing keeps it that way. */
+static void mmcsd_blk_retire(struct mmcsd_blk_device *blk_dev)
+{
+    rt_enter_critical();
+    rt_device_unregister(&blk_dev->dev);
+    /* rt_device_open() asserts that it is a device. */
+    blk_dev->dev.parent.type = RT_Object_Class_Device | RT_Object_Class_Static;
+    rt_exit_critical();
+    blk_dev->card = RT_NULL;
+    rt_list_remove(&blk_dev->list);
+    rt_list_insert_after(&blk_retired, &blk_dev->list);
+}
+
+/* Register the whole card (index < 0, part RT_NULL) or one partition. Called with
+ * blk_devices_lock held. */
+static struct mmcsd_blk_device *mmcsd_blk_register(struct rt_mmcsd_card *card,
+                                                   const struct dfs_partition *part,
+                                                   int index)
+{
+    struct mmcsd_blk_device *blk_dev;
+    char dname[RT_NAME_MAX + 1];
+    char sname[RT_NAME_MAX + 1];
+
+    if (part)
+        rt_snprintf(dname, sizeof(dname), "%s%d", card->host->name, index);
+    else
+        rt_snprintf(dname, sizeof(dname), "%s", card->host->name);
+    rt_snprintf(sname, sizeof(sname), "sem_%s%d", card->host->name, index + 1);
+
+    blk_dev = mmcsd_blk_alloc(dname, sname);
+    if (!blk_dev)
+        return RT_NULL;
 
     blk_dev->max_req_size = BLK_MIN((card->host->max_dma_segs *
                                      card->host->max_seg_size) >> 9,
                                     (card->host->max_blk_count *
                                      card->host->max_blk_size) >> 9);
-    blk_dev->part.offset = 0;
-    blk_dev->part.size   = 0;
-    rt_snprintf(sname, sizeof(sname) - 1, "sem_%s%d", card->host->name, 0);
-    blk_dev->part.lock = rt_sem_create(sname, 1, RT_IPC_FLAG_FIFO);
+    if (part)
+    {
+        rt_sem_t lock = blk_dev->part.lock;
+
+        blk_dev->part = *part;
+        blk_dev->part.lock = lock;
+    }
+
     /* register mmcsd device */
-    blk_dev->dev.type  = RT_Device_Class_Block;
+    blk_dev->dev.type = RT_Device_Class_Block;
 #ifdef RT_USING_DEVICE_OPS
     blk_dev->dev.ops  = &mmcsd_blk_ops;
 #else
@@ -681,78 +761,71 @@ rt_int32_t gpt_device_probe(struct rt_mmcsd_card *card)
     blk_dev->dev.control = rt_mmcsd_control;
 #endif
     blk_dev->card = card;
+    blk_dev->is_whole = (part == RT_NULL);
 
     blk_dev->geometry.bytes_per_sector = 1 << 9;
     blk_dev->geometry.block_size = mmcsd_geometry_block_size(card);
-    blk_dev->geometry.sector_count =
-        card->card_capacity * (1024 / 512);
+    blk_dev->geometry.sector_count = part ? part->size :
+                                     (rt_uint64_t)card->card_capacity * (1024 / 512);
 
     blk_dev->dev.user_data = blk_dev;
 
-    rt_device_register(&(blk_dev->dev), card->host->name,
-                       RT_DEVICE_FLAG_RDWR);
-    rt_list_insert_after(&blk_devices, &blk_dev->list);
-
-    for (i = 0; i < RT_GPT_PARTITION_MAX; i++)
+    if (rt_device_register(&(blk_dev->dev), dname, RT_DEVICE_FLAG_RDWR) != RT_EOK)
     {
-        blk_dev = rt_calloc(1, sizeof(struct mmcsd_blk_device));
-        if (!blk_dev)
+        LOG_E("register block device %s failed", dname);
+        if (blk_dev->removing)
         {
-            LOG_E("mmcsd:malloc memory failed!");
-            break;
-        }
-        blk_dev->max_req_size = BLK_MIN((card->host->max_dma_segs *
-                                         card->host->max_seg_size) >> 9,
-                                        (card->host->max_blk_count *
-                                         card->host->max_blk_size) >> 9);
-
-        /* get the first partition */
-        status = gpt_get_partition_param(card, &blk_dev->part, i);
-        if (status == RT_EOK)
-        {
-            rt_snprintf(dname, sizeof(dname) - 1, "%s%d", card->host->name, i);
-            rt_snprintf(sname, sizeof(sname) - 1, "sem_%s%d", card->host->name, i + 1);
-            blk_dev->part.lock = rt_sem_create(sname, 1, RT_IPC_FLAG_FIFO);
-
-            /* register mmcsd device */
-            blk_dev->dev.type = RT_Device_Class_Block;
-#ifdef RT_USING_DEVICE_OPS
-            blk_dev->dev.ops  = &mmcsd_blk_ops;
-#else
-            blk_dev->dev.init = rt_mmcsd_init;
-            blk_dev->dev.open = rt_mmcsd_open;
-            blk_dev->dev.close = rt_mmcsd_close;
-            blk_dev->dev.read = rt_mmcsd_read;
-            blk_dev->dev.write = rt_mmcsd_write;
-            blk_dev->dev.control = rt_mmcsd_control;
-#endif
-            blk_dev->card = card;
-
-            blk_dev->geometry.bytes_per_sector = 1 << 9;
-            blk_dev->geometry.block_size = mmcsd_geometry_block_size(card);
-            blk_dev->geometry.sector_count = blk_dev->part.size;
-
-            blk_dev->dev.user_data = blk_dev;
-
-            rt_device_register(&(blk_dev->dev), dname,
-                               RT_DEVICE_FLAG_RDWR);
-            rt_list_insert_after(&blk_devices, &blk_dev->list);
+            blk_dev->card = RT_NULL;
+            rt_list_insert_after(&blk_retired, &blk_dev->list);
         }
         else
         {
+            rt_sem_delete(blk_dev->part.lock);
             rt_free(blk_dev);
-            blk_dev = RT_NULL;
-            break;
         }
+        return RT_NULL;
+    }
+    rt_list_insert_after(&blk_devices, &blk_dev->list);
+    /* Not before: registering it resets its reference count. */
+    blk_dev->removing = RT_FALSE;
+
+    return blk_dev;
+}
 
 #ifdef RT_USING_DFS_MNTTABLE
-        if (blk_dev)
-        {
-            LOG_I("try to mount file system!");
-            /* try to mount file system on this block device */
-            dfs_mount_device(&(blk_dev->dev));
-        }
+#define MMCSD_BLK_AUTOMOUNT(blk_dev)              \
+    do                                            \
+    {                                             \
+        LOG_I("try to mount file system!");       \
+        dfs_mount_device(&((blk_dev)->dev));      \
+    } while (0)
+#else
+#define MMCSD_BLK_AUTOMOUNT(blk_dev) ((void)(blk_dev))
 #endif
+
+rt_int32_t gpt_device_probe(struct rt_mmcsd_card *card)
+{
+    rt_int32_t err = RT_EOK;
+    int i;
+    struct dfs_partition part;
+    struct mmcsd_blk_device *blk_dev;
+
+    if (!mmcsd_blk_register(card, RT_NULL, -1))
+    {
+        gpt_free();
+        return -1;
+    }
+
+    for (i = 0; i < RT_GPT_PARTITION_MAX; i++)
+    {
+        rt_memset(&part, 0, sizeof(part));
+        if (gpt_get_partition_param(card, &part, i) != RT_EOK)
+            break;
+
+        blk_dev = mmcsd_blk_register(card, &part, i);
+        if (!blk_dev)
+            break;
+        MMCSD_BLK_AUTOMOUNT(blk_dev);
     }
     gpt_free();
 
@@ -762,11 +835,10 @@ rt_int32_t gpt_device_probe(struct rt_mmcsd_card *card)
 rt_int32_t mbr_device_probe(struct rt_mmcsd_card *card)
 {
     rt_int32_t err = 0;
-    rt_uint8_t i, status;
+    int i;
     rt_uint8_t *sector;
-    char dname[10];
-    char sname[16];
-    struct mmcsd_blk_device *blk_dev = RT_NULL;
+    struct dfs_partition part;
+    struct mmcsd_blk_device *blk_dev;
 
     err = mmcsd_set_blksize(card);
     if (err)
@@ -783,120 +855,39 @@ rt_int32_t mbr_device_probe(struct rt_mmcsd_card *card)
         return -RT_ENOMEM;
     }
 
-    status = rt_mmcsd_req_blk(card, 0, sector, 1, 0);
-    if (status == RT_EOK)
-    {
-        blk_dev = rt_calloc(1, sizeof(struct mmcsd_blk_device));
-        if (!blk_dev)
-        {
-            LOG_E("mmcsd:malloc memory failed!");
-            return -1;
-        }
-        blk_dev->max_req_size = BLK_MIN((card->host->max_dma_segs *
-                                         card->host->max_seg_size) >> 9,
-                                        (card->host->max_blk_count *
-                                         card->host->max_blk_size) >> 9);
-        blk_dev->part.offset = 0;
-        blk_dev->part.size   = 0;
-        rt_snprintf(sname, sizeof(sname) - 1, "sem_%s%d", card->host->name, 0);
-        blk_dev->part.lock = rt_sem_create(sname, 1, RT_IPC_FLAG_FIFO);
-        /* register mmcsd device */
-        blk_dev->dev.type  = RT_Device_Class_Block;
-#ifdef RT_USING_DEVICE_OPS
-        blk_dev->dev.ops  = &mmcsd_blk_ops;
-#else
-        blk_dev->dev.init = rt_mmcsd_init;
-        blk_dev->dev.open = rt_mmcsd_open;
-        blk_dev->dev.close = rt_mmcsd_close;
-        blk_dev->dev.read = rt_mmcsd_read;
-        blk_dev->dev.write = rt_mmcsd_write;
-        blk_dev->dev.control = rt_mmcsd_control;
-#endif
-        blk_dev->card = card;
-
-        blk_dev->geometry.bytes_per_sector = 1 << 9;
-        blk_dev->geometry.block_size = mmcsd_geometry_block_size(card);
-        blk_dev->geometry.sector_count =
-            card->card_capacity * (1024 / 512);
-
-        blk_dev->dev.user_data = blk_dev;
-
-        rt_device_register(&(blk_dev->dev), card->host->name,
-                           RT_DEVICE_FLAG_RDWR);
-        rt_list_insert_after(&blk_devices, &blk_dev->list);
-        for (i = 0; i < RT_MMCSD_MAX_PARTITION; i++)
-        {
-            blk_dev = rt_calloc(1, sizeof(struct mmcsd_blk_device));
-            if (!blk_dev)
-            {
-                LOG_E("mmcsd:malloc memory failed!");
-                break;
-            }
-            blk_dev->max_req_size = BLK_MIN((card->host->max_dma_segs *
-                                             card->host->max_seg_size) >> 9,
-                                            (card->host->max_blk_count *
-                                             card->host->max_blk_size) >> 9);
-
-            /* get the first partition */
-            status = dfs_filesystem_get_partition(&blk_dev->part, sector, i);
-            if (status == RT_EOK)
-            {
-                rt_snprintf(dname, sizeof(dname) - 1, "%s%d", card->host->name, i);
-                rt_snprintf(sname, sizeof(sname) - 1, "sem_%s%d", card->host->name, i + 1);
-                blk_dev->part.lock = rt_sem_create(sname, 1, RT_IPC_FLAG_FIFO);
-
-                /* register mmcsd device */
-                blk_dev->dev.type = RT_Device_Class_Block;
-#ifdef RT_USING_DEVICE_OPS
-                blk_dev->dev.ops  = &mmcsd_blk_ops;
-#else
-                blk_dev->dev.init = rt_mmcsd_init;
-                blk_dev->dev.open = rt_mmcsd_open;
-                blk_dev->dev.close = rt_mmcsd_close;
-                blk_dev->dev.read = rt_mmcsd_read;
-                blk_dev->dev.write = rt_mmcsd_write;
-                blk_dev->dev.control = rt_mmcsd_control;
-#endif
-                blk_dev->card = card;
-
-                blk_dev->geometry.bytes_per_sector = 1 << 9;
-                blk_dev->geometry.block_size = mmcsd_geometry_block_size(card);
-                blk_dev->geometry.sector_count = blk_dev->part.size;
-
-                blk_dev->dev.user_data = blk_dev;
-
-                rt_device_register(&(blk_dev->dev), dname,
-                                   RT_DEVICE_FLAG_RDWR);
-                rt_list_insert_after(&blk_devices, &blk_dev->list);
-            }
-            else
-            {
-                rt_free(blk_dev);
-                blk_dev = RT_NULL;
-                break;
-            }
-
-#ifdef RT_USING_DFS_MNTTABLE
-            if (blk_dev)
-            {
-                LOG_I("try to mount file system!");
-                /* try to mount file system on this block device */
-                dfs_mount_device(&(blk_dev->dev));
-            }
-#endif
-        }
-    }
-    else
+    if (rt_mmcsd_req_blk(card, 0, sector, 1, 0) != RT_EOK)
     {
         LOG_E("read mmcsd first sector failed");
         err = -RT_ERROR;
+    }
+    else if (!mmcsd_blk_register(card, RT_NULL, -1))
+    {
+        err = -1;
+    }
+    else if (sector[510] == 0x55 && sector[511] == 0xAA &&
+             rt_memcmp(sector + 3, "EXFAT   ", 8) != 0 &&
+             rt_memcmp(sector + 54, "FAT", 3) != 0 &&
+             rt_memcmp(sector + 82, "FAT32", 5) != 0)
+    {
+        for (i = 0; i < 4 && i < RT_MMCSD_MAX_PARTITION; i++)
+        {
+            rt_memset(&part, 0, sizeof(part));
+            if (dfs_filesystem_get_partition(&part, sector, i) != RT_EOK)
+                break;
+            if (part.size == 0)
+                continue;
+
+            blk_dev = mmcsd_blk_register(card, &part, i);
+            if (!blk_dev)
+                break;
+            MMCSD_BLK_AUTOMOUNT(blk_dev);
+        }
     }
 
     /* release sector buffer */
     rt_free(sector);
 
     return err;
-
 }
 
 rt_int32_t rt_mmcsd_blk_probe(struct rt_mmcsd_card *card)
@@ -904,6 +895,7 @@ rt_int32_t rt_mmcsd_blk_probe(struct rt_mmcsd_card *card)
     uint32_t err = 0;
 
     LOG_D("probe mmcsd block device!");
+    rt_mutex_take(&blk_devices_lock, RT_WAITING_FOREVER);
     if (check_gpt(card) != 0)
     {
         err = gpt_device_probe(card);
@@ -912,10 +904,11 @@ rt_int32_t rt_mmcsd_blk_probe(struct rt_mmcsd_card *card)
     {
         err = mbr_device_probe(card);
     }
+    rt_mutex_release(&blk_devices_lock);
     return err;
 }
 
-rt_err_t rt_mmcsd_blk_remove(struct rt_mmcsd_card *card)
+static rt_err_t mmcsd_blk_remove_locked(struct rt_mmcsd_card *card)
 {
     rt_list_t *l, *n;
     struct mmcsd_blk_device *blk_dev;
@@ -945,8 +938,6 @@ rt_err_t rt_mmcsd_blk_remove(struct rt_mmcsd_card *card)
 
     for (l = (&blk_devices)->next; l != &blk_devices; l = l->next)
     {
-        char *mounted_path;
-
         blk_dev = (struct mmcsd_blk_device *)rt_list_entry(
             l, struct mmcsd_blk_device, list);
         if (blk_dev->card != card)
@@ -954,24 +945,15 @@ rt_err_t rt_mmcsd_blk_remove(struct rt_mmcsd_card *card)
             continue;
         }
 
-        mounted_path = (char *)dfs_filesystem_get_mounted_path(&blk_dev->dev);
-        if (!mounted_path)
+        if (!dfs_filesystem_get_mounted_path(&blk_dev->dev))
         {
             continue;
         }
 
-        mounted_path = rt_strdup(mounted_path);
-        if (!mounted_path)
-        {
-            result = -RT_ENOMEM;
-            goto restore_devices;
-        }
-
-        LOG_D("unmount file system %s for device %s.\r\n",
-              mounted_path, blk_dev->dev.parent.name);
-        result = dfs_unmount(mounted_path);
-        rt_free(mounted_path);
-        if (result != RT_EOK)
+        LOG_D("unmount file system for device %s.\r\n", blk_dev->dev.parent.name);
+        result = dfs_unmount_device(&blk_dev->dev);
+        /* Another thread may have unmounted it in the meantime */
+        if (result != RT_EOK && dfs_filesystem_get_mounted_path(&blk_dev->dev))
         {
             LOG_E("failed to unmount file system for device %s: %d",
                   blk_dev->dev.parent.name, result);
@@ -1017,12 +999,7 @@ rt_err_t rt_mmcsd_blk_remove(struct rt_mmcsd_card *card)
             continue;
         }
 
-        rt_device_unregister(&blk_dev->dev);
-        result = rt_sem_take(blk_dev->part.lock, RT_WAITING_FOREVER);
-        RT_ASSERT(result == RT_EOK);
-        rt_list_remove(&blk_dev->list);
-        rt_sem_delete(blk_dev->part.lock);
-        rt_free(blk_dev);
+        mmcsd_blk_retire(blk_dev);
     }
 
     return RT_EOK;
@@ -1043,6 +1020,136 @@ restore_devices:
             rt_sem_release(blk_dev->part.lock);
         }
     }
+
+    return result;
+}
+
+rt_err_t rt_mmcsd_blk_remove(struct rt_mmcsd_card *card)
+{
+    rt_err_t result;
+
+    rt_mutex_take(&blk_devices_lock, RT_WAITING_FOREVER);
+    result = mmcsd_blk_remove_locked(card);
+    rt_mutex_release(&blk_devices_lock);
+
+    return result;
+}
+
+/* The block device of a whole card, or RT_NULL if disk is something else. */
+static struct mmcsd_blk_device *mmcsd_blk_whole(rt_device_t disk)
+{
+    rt_list_t *l;
+
+    for (l = (&blk_devices)->next; l != &blk_devices; l = l->next)
+    {
+        struct mmcsd_blk_device *blk_dev =
+            rt_list_entry(l, struct mmcsd_blk_device, list);
+
+        if (&blk_dev->dev == disk && blk_dev->is_whole)
+            return blk_dev;
+    }
+
+    return RT_NULL;
+}
+
+static rt_err_t mmcsd_blk_part_attach_locked(rt_device_t disk, const struct rt_device_blk_partition *arg)
+{
+    struct mmcsd_blk_device *whole = mmcsd_blk_whole(disk);
+    struct dfs_partition part;
+    rt_uint64_t end_sector;
+
+    if (!whole || !arg || arg->index >= RT_MMCSD_MAX_PARTITION || arg->sector_count == 0)
+        return -RT_EINVAL;
+
+    end_sector = (rt_uint64_t)arg->sector_begin + arg->sector_count;
+    if ((rt_uint64_t)arg->sector_begin >= whole->geometry.sector_count ||
+        end_sector > whole->geometry.sector_count ||
+        end_sector > 0x100000000ULL)
+        return -RT_EINVAL;
+
+    rt_memset(&part, 0, sizeof(part));
+    part.type = arg->type;
+    part.offset = arg->sector_begin;
+    part.size = arg->sector_count;
+
+    return mmcsd_blk_register(whole->card, &part, arg->index) ? RT_EOK : -RT_ERROR;
+}
+
+/* Make a partition just added to the partition table of disk usable without
+ * probing the card again. The caller has opened disk, which keeps it from being
+ * removed. */
+static rt_err_t mmcsd_blk_part_attach(rt_device_t disk, const struct rt_device_blk_partition *arg)
+{
+    rt_err_t result;
+
+    rt_mutex_take(&blk_devices_lock, RT_WAITING_FOREVER);
+    result = mmcsd_blk_part_attach_locked(disk, arg);
+    rt_mutex_release(&blk_devices_lock);
+
+    return result;
+}
+
+static rt_err_t mmcsd_blk_part_detach_locked(rt_device_t disk, const struct rt_device_blk_partition *arg)
+{
+    struct mmcsd_blk_device *whole = mmcsd_blk_whole(disk);
+    struct mmcsd_blk_device *blk_dev = RT_NULL;
+    rt_list_t *l;
+    char dname[RT_NAME_MAX + 1];
+    rt_bool_t busy;
+
+    if (!whole || !arg || arg->index >= RT_MMCSD_MAX_PARTITION)
+        return -RT_EINVAL;
+
+    rt_snprintf(dname, sizeof(dname), "%s%d", whole->card->host->name, arg->index);
+    for (l = (&blk_devices)->next; l != &blk_devices; l = l->next)
+    {
+        struct mmcsd_blk_device *iter =
+            rt_list_entry(l, struct mmcsd_blk_device, list);
+
+        if (iter->card == whole->card && !iter->is_whole &&
+            rt_strncmp(iter->dev.parent.name, dname, RT_NAME_MAX) == 0)
+        {
+            blk_dev = iter;
+            break;
+        }
+    }
+    if (!blk_dev)
+        return -RT_EEMPTY;
+
+    if (rt_sem_take(blk_dev->part.lock, RT_WAITING_FOREVER) != RT_EOK)
+        return -RT_ERROR;
+    busy = blk_dev->opened || blk_dev->dev.ref_count != 0;
+    if (!busy)
+        blk_dev->removing = RT_TRUE;
+    rt_sem_release(blk_dev->part.lock);
+    if (busy)
+        return -RT_EBUSY;
+
+    /* A mount that has begun, but not opened it yet. Not under the lock of the
+     * partition, which an unmount takes under the lock of dfs. */
+    if (dfs_filesystem_device_busy(&blk_dev->dev))
+    {
+        if (rt_sem_take(blk_dev->part.lock, RT_WAITING_FOREVER) == RT_EOK)
+        {
+            blk_dev->removing = RT_FALSE;
+            rt_sem_release(blk_dev->part.lock);
+        }
+        return -RT_EBUSY;
+    }
+    mmcsd_blk_retire(blk_dev);
+
+    return RT_EOK;
+}
+
+/* Remove the block device of a partition. -RT_EBUSY while it is in use. The
+ * caller has opened disk, as for mmcsd_blk_part_attach(). */
+static rt_err_t mmcsd_blk_part_detach(rt_device_t disk, const struct rt_device_blk_partition *arg)
+{
+    rt_err_t result;
+
+    rt_mutex_take(&blk_devices_lock, RT_WAITING_FOREVER);
+    result = mmcsd_blk_part_detach_locked(disk, arg);
+    rt_mutex_release(&blk_devices_lock);
 
     return result;
 }

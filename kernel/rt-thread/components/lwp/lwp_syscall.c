@@ -895,7 +895,7 @@ static int sys_ioctl_block(struct dfs_fd *d, int cmd, void *data)
     }
     case RT_DEVICE_CTRL_BLK_SYNC:
         return dfs_file_ioctl(d, cmd, RT_NULL);
-    default:
+    default: /* RT_DEVICE_CTRL_BLK_PART_ATTACH and _DETACH are for the kernel only */
         return -ENOSYS;
     }
 }
@@ -946,7 +946,7 @@ int sys_ioctl(int fd, unsigned long request, void* data)
      * RT_DEVICE_CTRL_CHAR_STREAM), which keep their old path. Decided and run
      * on one pinned descriptor, so a dup2() cannot swap a block device in
      * after the check. */
-    if (!tagged && c >= RT_DEVICE_CTRL_BLK_GETGEOME && c <= RT_DEVICE_CTRL_BLK_PARTITION)
+    if (!tagged && c >= RT_DEVICE_CTRL_BLK_GETGEOME && c <= RT_DEVICE_CTRL_BLK_PART_DETACH)
     {
         struct dfs_fd *d = fd_get_ref(fd);
 
@@ -1680,6 +1680,11 @@ int sys_munmap(void *addr, size_t length)
     return lwp_munmap(addr, length);
 }
 
+int sys_msync(void *addr, size_t length, int flags)
+{
+    return lwp_msync(addr, length, flags);
+}
+
 void *sys_mremap(void *old_address, size_t old_size,
              size_t new_size, int flags, void *new_address)
 {
@@ -2256,6 +2261,7 @@ int _sys_fork(void)
 {
     rt_base_t level;
     int tid = 0;
+    int copied;
     struct rt_lwp *lwp = RT_NULL;
     struct rt_lwp *self_lwp = RT_NULL;
     rt_thread_t thread = RT_NULL;
@@ -2286,15 +2292,20 @@ int _sys_fork(void)
 
     self_lwp = lwp_self();
 
-    /* copy process */
-    if (_copy_process(lwp, self_lwp) != 0)
+    /* copy process and lwp struct data (the end of the heap), while the other
+     * threads of the process do not map or unmap */
+    rt_mm_lock();
+    copied = _copy_process(lwp, self_lwp);
+    if (copied == 0)
+    {
+        lwp_struct_copy(lwp, self_lwp);
+    }
+    rt_mm_unlock();
+    if (copied != 0)
     {
         SET_ERRNO(ENOMEM);
         goto fail;
     }
-
-    /* copy lwp struct data */
-    lwp_struct_copy(lwp, self_lwp);
 
     /* copy files */
     if (lwp_copy_files(lwp, self_lwp) != 0)
@@ -4505,13 +4516,17 @@ int32_t sys_waitpid(int32_t pid, int *status, int options)
         return -EFAULT;
     }
     ret = lwp_waitpid_prepare(pid, status ? &status_k : RT_NULL, options);
-    if (ret != -1 && status &&
+    if (ret <= 0)
+    {
+        return ret;
+    }
+    if (status &&
         lwp_put_to_user(status, &status_k, sizeof(status_k)) != sizeof(status_k))
     {
         lwp_waitpid_finalize(ret, 0);
         return -EFAULT;
     }
-    if (ret != -1 && lwp_waitpid_finalize(ret, 1) != 0)
+    if (lwp_waitpid_finalize(ret, 1) != 0)
     {
         return -ECHILD;
     }
@@ -5526,6 +5541,12 @@ int sys_fsync(int fd)
     return res < 0 ? GET_ERRNO() : 0;
 }
 
+int sys_sync(void)
+{
+    dfs_file_sync_all();
+    return 0;
+}
+
 int sys_statfs(const char* path, struct statfs* buf)
 {
     int ret = -1;
@@ -5819,6 +5840,8 @@ const static void* func_table[] =
     SYSCALL_SIGN(sys_getsid),
     SYSCALL_SIGN(sys_ftruncate), /* 170 */
     SYSCALL_SIGN(sys_setitimer),
+    SYSCALL_USPACE(SYSCALL_SIGN(sys_msync)),
+    SYSCALL_SIGN(sys_sync),
 };
 
 const void *lwp_get_sys_api(rt_uint32_t number)

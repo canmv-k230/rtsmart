@@ -83,7 +83,7 @@ struct rt_lwp
     struct rt_lwp *first_child;
     struct rt_lwp *sibling;
 
-    rt_list_t wait_list;
+    rt_list_t wait_list;    /* Its threads in waitpid() */
     int32_t  finish;
     int  lwp_ret;
     int  wait_status_set;

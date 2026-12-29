@@ -97,6 +97,26 @@ struct cu_data
 };
 
 /*
+ * Many servers refuse a client on a port from 1024 up. If no lower one is
+ * free, the first call picks any port.
+ */
+static void bind_low_port(int sock)
+{
+	struct sockaddr_in local;
+	int port;
+
+	memset(&local, 0, sizeof(local));
+	local.sin_family = AF_INET;
+	local.sin_addr.s_addr = htonl(INADDR_ANY);
+	for (port = 1023; port >= 665; port--)
+	{
+		local.sin_port = htons(port);
+		if (bind(sock, (struct sockaddr *)&local, sizeof(local)) == 0)
+			break;
+	}
+}
+
+/*
  * Create a UDP based client handle.
  * If *sockp<0, *sockp is set to a newly created UPD socket.
  * If raddr->sin_port is 0 a binder on the remote machine
@@ -183,6 +203,7 @@ CLIENT *clntudp_bufcreate(struct sockaddr_in *raddr,
 			rt_kprintf("create socket error\n");
 			goto fooy;
 		}
+		bind_low_port(*sockp);
 		cu->cu_closeit = TRUE;
 	}
 	else
@@ -229,7 +250,13 @@ static enum clnt_stat clntudp_call(CLIENT *cl, uint32_t proc,
 	int nrefreshes = 2;			/* number of times to refresh cred */
 	int ret;
 	int retry = 3;
+	rt_tick_t start_tick;
+	rt_tick_t wait_ticks;
+	int max_drops;
 call_again:
+	wait_ticks = rt_tick_from_millisecond((rt_int32_t)(cu->cu_wait.tv_sec * 1000 + cu->cu_wait.tv_usec / 1000));
+	if (wait_ticks == 0)
+		wait_ticks = rt_tick_from_millisecond(1000);
 	xdrs = &(cu->cu_outxdrs);
 	xdrs->x_op = XDR_ENCODE;
 	XDR_SETPOS(xdrs, cu->cu_xdrpos);
@@ -249,6 +276,8 @@ call_again:
 	outlen = (int) XDR_GETPOS(xdrs);
 
 send_again:
+	start_tick = rt_tick_get();
+	max_drops = 64;
 	ret = sendto(cu->cu_sock, cu->cu_outbuf, outlen, 0,
 			   (struct sockaddr *) &(cu->cu_raddr), cu->cu_rlen);
 	if (ret != outlen)
@@ -269,6 +298,7 @@ send_again:
 	reply_msg.acpted_rply.ar_results.proc = xresults;
 
 	/* do recv */
+recv_again:
 	do
 	{
 		fromlen = sizeof(struct sockaddr);
@@ -289,9 +319,21 @@ send_again:
 		return RPC_CANTRECV;
 	}
 
-	/* see if reply transaction id matches sent id */
-	if (*((uint32_t *) (cu->cu_inbuf)) != *((uint32_t *) (cu->cu_outbuf)))
-		goto send_again;
+	/* Ignore stray packets from other peers or late answers to earlier calls,
+	 * bounded by packet count and wait deadline so we never spin indefinitely. */
+	if (from.sin_addr.s_addr != cu->cu_raddr.sin_addr.s_addr ||
+		from.sin_port != cu->cu_raddr.sin_port ||
+		*((uint32_t *) (cu->cu_inbuf)) != *((uint32_t *) (cu->cu_outbuf)))
+	{
+		if (--max_drops > 0 && (rt_tick_t)(rt_tick_get() - start_tick) < wait_ticks)
+			goto recv_again;
+		if (retry--)
+			goto send_again;
+		cu->cu_error.re_errno = ETIMEDOUT;
+		cu->cu_error.re_status = RPC_CANTRECV;
+		nfs_unlock();
+		return RPC_CANTRECV;
+	}
 
 	/* we now assume we have the proper reply */
 

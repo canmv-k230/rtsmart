@@ -108,6 +108,9 @@ config MSH_CMD_LIST_FD
 config MSH_CMD_MKFS
     bool "mkfs - format a filesystem"
 
+config MSH_CMD_FDISK
+    bool "fdisk - edit the MBR partition table of a disk"
+
 endif
 
 endmenu

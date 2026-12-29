@@ -30,6 +30,9 @@ int lwp_map_area_insert(struct lwp_avl_struct **avl_tree, size_t addr, size_t si
     ma->size = size;
     ma->type = ma_type;
     ma->unmap_all_addr = 0;
+    ma->map = RT_NULL;
+    ma->file_page = 0;
+    ma->read_only = 0;
 
     node = (struct lwp_avl_struct *)rt_malloc(sizeof(struct lwp_avl_struct));
     if (!node)

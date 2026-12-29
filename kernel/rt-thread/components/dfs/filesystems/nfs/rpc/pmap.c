@@ -10,7 +10,7 @@
 #include "clnt.h"
 #include <rpc/rpc.h>
 
-static struct timeval timeout = { 5, 0 };
+static struct timeval timeout = { 1, 0 };    /* per try, as in clnt_create() */
 static struct timeval tottimeout = { 60, 0 };
 
 
@@ -43,6 +43,10 @@ uint16_t pmap_getport(struct sockaddr_in *address, uint32_t program, uint32_t ve
 
 	if (client != (CLIENT *) NULL)
 	{
+		/* clntudp_bufcreate() sets no receive timeout: without a server the
+		 * call would never return. */
+		CLNT_CONTROL(client, CLSET_TIMEOUT, (char *)&timeout);
+
 		parms.pm_prog = program;
 		parms.pm_vers = version;
 		parms.pm_prot = protocol;
@@ -52,10 +56,9 @@ uint16_t pmap_getport(struct sockaddr_in *address, uint32_t program, uint32_t ve
 		{
 			rt_kprintf("pmap failure\n");
 		}
-		CLNT_DESTROY(client);
+		CLNT_DESTROY(client);	/* closes the socket too */
 	}
 
-	(void) close(socket);
 	address->sin_port = 0;
 
 	return (port);

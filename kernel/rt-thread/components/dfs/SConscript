@@ -3,9 +3,13 @@ from building import *
 # The set of source files associated with this SConscript file.
 src = Split('''
 src/dfs.c
+src/dfs_cache.c
+src/dfs_common.c
 src/dfs_file.c
 src/dfs_fs.c
+src/dfs_mmap.c
 src/dfs_posix.c
+src/fdisk.c
 ''')
 cwd = GetCurrentDir()
 CPPPATH = [cwd + "/include"]

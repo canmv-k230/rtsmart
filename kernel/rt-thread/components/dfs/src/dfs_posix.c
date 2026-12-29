@@ -992,29 +992,31 @@ int chdir(const char *path)
         return -1; /* build path failed */
     }
 
-    dfs_lock();
+    /* Not under the DFS lock: an open takes that under the fnode lock, so another
+     * thread's open and this one could wait for each other forever. */
     d = opendir(fullpath);
     if (d == NULL)
     {
         rt_free(fullpath);
         /* this is a not exist directory */
-        dfs_unlock();
 
         return -1;
     }
 
     /* close directory stream */
     closedir(d);
+
+    dfs_lock();
 #ifdef RT_USING_LWP
     /* copy full path to working directory */
     lwp_setcwd(fullpath);
 #else
     rt_strncpy(working_directory, fullpath, DFS_PATH_MAX);
 #endif
+    dfs_unlock();
+
     /* release normalize directory path name */
     rt_free(fullpath);
-
-    dfs_unlock();
 
     return 0;
 }

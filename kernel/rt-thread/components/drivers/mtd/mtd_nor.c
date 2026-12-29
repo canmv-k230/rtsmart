@@ -95,4 +95,16 @@ rt_err_t rt_mtd_nor_register_device(const char               *name,
     return rt_device_register(dev, name, RT_DEVICE_FLAG_RDWR | RT_DEVICE_FLAG_STANDALONE);
 }
 
+/* NAND devices have the type RT_Device_Class_MTD too. */
+rt_bool_t rt_mtd_is_nor_device(rt_device_t dev)
+{
+    if (dev == RT_NULL || dev->type != RT_Device_Class_MTD)
+        return RT_FALSE;
+#ifdef RT_USING_DEVICE_OPS
+    return dev->ops == &mtd_nor_ops;
+#else
+    return dev->read == _mtd_read;
+#endif
+}
+
 #endif

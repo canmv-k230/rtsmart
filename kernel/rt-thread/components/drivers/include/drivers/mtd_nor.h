@@ -39,6 +39,7 @@ struct rt_mtd_nor_driver_ops
 };
 
 rt_err_t rt_mtd_nor_register_device(const char* name, struct rt_mtd_nor_device* device);
+rt_bool_t rt_mtd_is_nor_device(rt_device_t dev);
 
 rt_inline rt_uint32_t rt_mtd_nor_read_id(struct rt_mtd_nor_device* device)
 {

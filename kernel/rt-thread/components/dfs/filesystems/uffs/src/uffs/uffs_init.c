@@ -147,6 +147,14 @@ URET uffs_ReleaseDevice(uffs_Device *dev)
 {
 	URET ret;
 
+	// pages that could not be written so far: writing them takes the block info,
+	// and if it fails again then nothing must have been released.
+	ret = uffs_BufFlushAll(dev);
+	if (ret != U_SUCC) {
+		uffs_Perror(UFFS_MSG_SERIOUS,  "fail to flush page buffers.");
+		goto ext;
+	}
+
 	ret = uffs_BlockInfoReleaseCache(dev);
 	if (ret != U_SUCC) {
 		uffs_Perror(UFFS_MSG_SERIOUS,  "fail to release block info.");

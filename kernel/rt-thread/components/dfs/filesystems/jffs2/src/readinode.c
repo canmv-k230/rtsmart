@@ -86,19 +86,21 @@ static void jffs2_free_tmp_dnode_info_list(struct rb_root *list)
 		else if (this->rb_right)
 			this = this->rb_right;
 		else {
+			/* 'this' is a part of what is freed */
+			struct rb_node *parent = this->rb_parent;
+
+			if (parent) {
+				if (parent->rb_left == this)
+					parent->rb_left = NULL;
+				else if (parent->rb_right == this)
+					parent->rb_right = NULL;
+				else BUG();
+			}
 			tn = rb_entry(this, struct jffs2_tmp_dnode_info, rb);
 			jffs2_free_full_dnode(tn->fn);
 			jffs2_free_tmp_dnode_info(tn);
 
-			this = this->rb_parent;
-			if (!this)
-				break;
-
-			if (this->rb_left == &tn->rb)
-				this->rb_left = NULL;
-			else if (this->rb_right == &tn->rb)
-				this->rb_right = NULL;
-			else BUG();
+			this = parent;
 		}
 	}
 	list->rb_node = NULL;
@@ -577,6 +579,11 @@ static int jffs2_do_read_inode_internal(struct jffs2_sb_info *c,
 		tn = rb_entry(rb, struct jffs2_tmp_dnode_info, rb);
 		fn = tn->fn;
 
+		if (ret) {
+			/* Out of memory before this node */
+			jffs2_free_full_dnode(fn);
+			goto next_tn;
+		}
 		if (f->metadata) {
 			if (likely(tn->version >= mdata_ver)) {
 				JFFS2_DBG_READINODE("obsoleting old metadata at 0x%08x\n", ref_offset(f->metadata->raw));
@@ -598,7 +605,9 @@ static int jffs2_do_read_inode_internal(struct jffs2_sb_info *c,
 		}
 
 		if (fn->size) {
-			jffs2_add_full_dnode_to_inode(c, f, fn);
+			ret = jffs2_add_full_dnode_to_inode(c, f, fn);
+			if (ret)
+				jffs2_free_full_dnode(fn);
 		} else {
 			/* Zero-sized node at end of version list. Just a metadata update */
 			JFFS2_DBG_READINODE("metadata @%08x: ver %d\n", ref_offset(fn->raw), tn->version);
@@ -630,6 +639,13 @@ static int jffs2_do_read_inode_internal(struct jffs2_sb_info *c,
 			tn->rb.rb_right->rb_parent = NULL;
 
 		jffs2_free_tmp_dnode_info(tn);
+	}
+	if (ret) {
+		/* Reads would return zeros or old data where nodes are missing. */
+		JFFS2_ERROR("cannot build the node tree for ino %u, returned error is %d\n", f->inocache->ino, ret);
+		up(&f->sem);
+		jffs2_do_clear_inode(c, f);
+		return ret;
 	}
 	jffs2_dbg_fragtree_paranoia_check_nolock(f);
 
@@ -859,6 +875,8 @@ void jffs2_do_clear_inode(struct jffs2_sb_info *c, struct jffs2_inode_info *f)
 	struct jffs2_full_dirent *fd, *fds;
 	int deleted;
 
+	/* When reading an inode fails, it is cleared there and again by its last
+	 * iput(). Leave nothing that could be freed twice. */
 	down(&f->sem);
 	deleted = f->inocache && !f->inocache->nlink;
 
@@ -869,9 +887,11 @@ void jffs2_do_clear_inode(struct jffs2_sb_info *c, struct jffs2_inode_info *f)
 		if (deleted)
 			jffs2_mark_node_obsolete(c, f->metadata->raw);
 		jffs2_free_full_dnode(f->metadata);
+		f->metadata = NULL;
 	}
 
 	jffs2_kill_fragtree(&f->fragtree, deleted?c:NULL);
+	f->fragtree.rb_node = NULL;
 
 	if (f->target) {
 		kfree(f->target);
@@ -879,6 +899,7 @@ void jffs2_do_clear_inode(struct jffs2_sb_info *c, struct jffs2_inode_info *f)
 	}
 	
 	fds = f->dents;
+	f->dents = NULL;
 	while(fds) {
 		fd = fds;
 		fds = fd->next;
@@ -887,8 +908,10 @@ void jffs2_do_clear_inode(struct jffs2_sb_info *c, struct jffs2_inode_info *f)
 
 	if (f->inocache && f->inocache->state != INO_STATE_CHECKING) {
 		jffs2_set_inocache_state(c, f->inocache, INO_STATE_CHECKEDABSENT);
-		if (f->inocache->nodes == (void *)f->inocache)
+		if (f->inocache->nodes == (void *)f->inocache) {
 			jffs2_del_ino_cache(c, f->inocache);
+			f->inocache = NULL;
+		}
 	}
 
 	up(&f->sem);

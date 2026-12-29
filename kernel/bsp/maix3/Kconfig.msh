@@ -293,6 +293,7 @@ config MSH_CMD_LIST_CONNECTOR
 
 config MSH_CMD_LIST_SENSOR
     bool "list_sensor"
+    default y
     help
         List detected camera sensor drivers (requires non-CanMV SDK config,
         i.e. CONFIG_SDK_ENABLE_CANMV unset).

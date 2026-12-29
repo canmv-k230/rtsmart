@@ -23,6 +23,7 @@
 #include <lwp_user_mm.h>
 #include <lwp_arch.h>
 #include <lwp_mm.h>
+#include <dfs_mmap.h>
 
 #include "rvv_ops.h"
 
@@ -123,6 +124,9 @@ static struct lwp_avl_struct *lwp_map_area_node_create(size_t addr, size_t size,
     ma->size = size;
     ma->type = type;
     ma->unmap_all_addr = unmap_all_addr;
+    ma->map = RT_NULL;
+    ma->file_page = 0;
+    ma->read_only = 0;
     rt_memset(node, 0, sizeof(*node));
     node->avl_key = addr;
     node->data = ma;
@@ -133,6 +137,10 @@ static void lwp_map_area_node_free(struct lwp_avl_struct *node)
 {
     if (node)
     {
+        if (((struct rt_mm_area_struct *)node->data)->map)
+        {
+            dfs_map_put(((struct rt_mm_area_struct *)node->data)->map);
+        }
         rt_free(node->data);
         rt_free(node);
     }
@@ -171,6 +179,53 @@ static void lwp_map_area_set_unmap_all_addr(struct rt_lwp *lwp, void *map_va,
     }
 }
 
+/* A part of a mapped file that is being unmapped. Its pages are written back
+ * once rt_mm_lock is released: that can take long, and waits for the locks of
+ * the file system. */
+struct lwp_file_part
+{
+    struct lwp_file_part *next;
+    struct dfs_map *map;    /* with a reference */
+    size_t page;
+    size_t count;
+};
+
+static struct lwp_file_part *lwp_file_part_create(const struct rt_mm_area_struct *ma,
+                                                  size_t start, size_t end)
+{
+    struct lwp_file_part *part = (struct lwp_file_part *)rt_malloc(sizeof(*part));
+
+    if (part)
+    {
+        part->next = RT_NULL;
+        part->map = ma->map;
+        part->page = ma->file_page + (start - ma->addr) / ARCH_PAGE_SIZE;
+        part->count = (end - start) / ARCH_PAGE_SIZE;
+        dfs_map_ref(part->map);
+    }
+    return part;
+}
+
+/* Without rt_mm_lock. @unmapped: or the unmapping failed, and they stay. */
+static void lwp_file_parts_close(struct lwp_file_part *part, int unmapped)
+{
+    while (part)
+    {
+        struct lwp_file_part *next = part->next;
+
+        if (unmapped)
+        {
+            dfs_map_close(part->map, part->page, part->count);
+        }
+        else
+        {
+            dfs_map_put(part->map);
+        }
+        rt_free(part);
+        part = next;
+    }
+}
+
 void lwp_unmap_user_space(struct rt_lwp *lwp)
 {
     struct lwp_avl_struct *node = RT_NULL;
@@ -186,6 +241,7 @@ void lwp_unmap_user_space(struct rt_lwp *lwp)
         {
             case MM_AREA_TYPE_DATA:
             case MM_AREA_TYPE_TEXT:
+            case MM_AREA_TYPE_FILE:
                 pa_need_free = 1;
                 break;
             case MM_AREA_TYPE_SHM:
@@ -193,6 +249,10 @@ void lwp_unmap_user_space(struct rt_lwp *lwp)
                 break;
         }
         unmap_range(lwp, (void *)ma->addr, ma->size, pa_need_free);
+        if (ma->map)
+        {
+            dfs_map_close(ma->map, ma->file_page, ma->size / ARCH_PAGE_SIZE);
+        }
         lwp_map_area_remove(&lwp->map_area, ma->addr);
     }
 
@@ -225,7 +285,90 @@ static void *_lwp_map_user(struct rt_lwp *lwp, void *map_va, size_t map_size, in
     return va;
 }
 
-static int _lwp_unmap_user(struct rt_lwp *lwp, void *va)
+static int lwp_is_free(struct rt_lwp *lwp, size_t addr, size_t size)
+{
+    struct lwp_avl_struct *next;
+
+    if (lwp_map_find(lwp->map_area, addr))
+    {
+        return 0;
+    }
+    next = lwp_map_find_next(lwp->map_area, addr);
+    return !next || next->avl_key - addr >= size;
+}
+
+/* A free part of the user space, the lowest as for other mappings. */
+static size_t lwp_find_free(struct rt_lwp *lwp, size_t size)
+{
+    size_t addr = USER_VADDR_START;
+
+    while (size <= USER_VADDR_TOP - addr)
+    {
+        struct lwp_avl_struct *node = lwp_map_find(lwp->map_area, addr);
+        struct rt_mm_area_struct *ma;
+
+        if (!node)
+        {
+            node = lwp_map_find_next(lwp->map_area, addr);
+            if (!node || node->avl_key - addr >= size)
+            {
+                return addr;
+            }
+        }
+        ma = (struct rt_mm_area_struct *)node->data;
+        addr = ma->addr + ma->size;
+        if (addr >= USER_VADDR_TOP)
+        {
+            break;
+        }
+    }
+    return 0;
+}
+
+/* Maps @pages, pages of a file from @file_page on. The area takes over the
+ * caller's reference on @map and on each page; on failure they stay with it. */
+static void *_lwp_map_user_file(struct rt_lwp *lwp, void *map_va, struct dfs_map *map,
+                                size_t file_page, void **pages, size_t count, int read_only)
+{
+    size_t size = count * ARCH_PAGE_SIZE;
+    struct lwp_avl_struct *node;
+    struct rt_mm_area_struct *ma;
+    size_t i;
+
+    if (!map_va)
+    {
+        map_va = (void *)lwp_find_free(lwp, size);
+    }
+    if (!map_va)
+    {
+        return RT_NULL;
+    }
+    node = lwp_map_area_node_create((size_t)map_va, size, MM_AREA_TYPE_FILE, 0);
+    if (!node)
+    {
+        return RT_NULL;
+    }
+    for (i = 0; i < count; i++)
+    {
+        if (!rt_hw_mmu_map(&lwp->mmu_info, (char *)map_va + i * ARCH_PAGE_SIZE,
+                           (char *)pages[i] + PV_OFFSET, ARCH_PAGE_SIZE,
+                           read_only ? MMU_MAP_U_RO : MMU_MAP_U_RWCB))
+        {
+            unmap_range(lwp, map_va, i * ARCH_PAGE_SIZE, 0);
+            lwp_map_area_node_free(node);
+            return RT_NULL;
+        }
+    }
+    ma = (struct rt_mm_area_struct *)node->data;
+    ma->map = map;
+    ma->file_page = file_page;
+    ma->read_only = read_only;
+    lwp_avl_insert(node, &lwp->map_area);
+    return map_va;
+}
+
+/* @part: for a mapped file, to be closed without rt_mm_lock. */
+static int _lwp_unmap_user(struct rt_lwp *lwp, void *va, struct lwp_file_part *part)
 {
     struct lwp_avl_struct *ma_avl_node = RT_NULL;
     struct rt_mm_area_struct *ma = RT_NULL;
@@ -244,22 +387,28 @@ static int _lwp_unmap_user(struct rt_lwp *lwp, void *va)
     ma = (struct rt_mm_area_struct *)ma_avl_node->data;
 
     RT_ASSERT(ma->type < MM_AREA_TYPE_UNKNOW);
-    if ((ma->type == MM_AREA_TYPE_DATA) || (ma->type == MM_AREA_TYPE_TEXT))
+    if ((ma->type == MM_AREA_TYPE_DATA) || (ma->type == MM_AREA_TYPE_TEXT) ||
+        (ma->type == MM_AREA_TYPE_FILE))
     {
         pa_need_free = 1;
     }
     unmap_range(lwp, (void *)ma->addr, ma->size, pa_need_free);
+    part->map = ma->map;
+    part->page = ma->file_page;
+    part->count = ma->size / ARCH_PAGE_SIZE;
     lwp_map_area_remove(&lwp->map_area, ma->addr);
 
     return 0;
 }
 
 static int lwp_unmap_user_range_prepare(struct rt_lwp *lwp, size_t start, size_t end,
-                                        struct lwp_avl_struct **tail)
+                                        struct lwp_avl_struct **tail,
+                                        struct lwp_file_part **parts)
 {
     size_t current = start;
 
     *tail = RT_NULL;
+    *parts = RT_NULL;
     while (current < end)
     {
         struct lwp_avl_struct *node;
@@ -307,6 +456,26 @@ static int lwp_unmap_user_range_prepare(struct rt_lwp *lwp, size_t start, size_t
             {
                 return -ENOMEM;
             }
+            if (ma->map)
+            {
+                struct rt_mm_area_struct *tail_ma = (struct rt_mm_area_struct *)(*tail)->data;
+
+                dfs_map_ref(ma->map);
+                tail_ma->map = ma->map;
+                tail_ma->file_page = ma->file_page + (segment_end - ma->addr) / ARCH_PAGE_SIZE;
+                tail_ma->read_only = ma->read_only;
+            }
+        }
+        if (ma->map)
+        {
+            struct lwp_file_part *part = lwp_file_part_create(ma, current, segment_end);
+
+            if (!part)
+            {
+                return -ENOMEM;
+            }
+            part->next = *parts;
+            *parts = part;
         }
 
         current = segment_end;
@@ -326,7 +495,8 @@ static void lwp_unmap_user_area(struct rt_lwp *lwp, struct lwp_avl_struct *node,
     int pa_need_free = 0;
 
     RT_ASSERT(ma->type < MM_AREA_TYPE_UNKNOW);
-    if ((ma->type == MM_AREA_TYPE_DATA) || (ma->type == MM_AREA_TYPE_TEXT))
+    if ((ma->type == MM_AREA_TYPE_DATA) || (ma->type == MM_AREA_TYPE_TEXT) ||
+        (ma->type == MM_AREA_TYPE_FILE))
     {
         pa_need_free = 1;
     }
@@ -338,6 +508,11 @@ static void lwp_unmap_user_area(struct rt_lwp *lwp, struct lwp_avl_struct *node,
 
     if (offset == 0 && length == ma->size)
     {
+        /* Not the last reference: the part has one. */
+        if (ma->map)
+        {
+            dfs_map_put(ma->map);
+        }
         lwp_map_area_remove(&lwp->map_area, ma->addr);
     }
     else if (offset == 0)
@@ -345,6 +520,7 @@ static void lwp_unmap_user_area(struct rt_lwp *lwp, struct lwp_avl_struct *node,
         lwp_avl_remove(node, &lwp->map_area);
         ma->addr += length;
         ma->size -= length;
+        ma->file_page += length / ARCH_PAGE_SIZE;
         if (ma->unmap_all_addr && ma->unmap_all_addr < ma->addr)
         {
             ma->unmap_all_addr = 0;
@@ -374,13 +550,16 @@ static void lwp_unmap_user_area(struct rt_lwp *lwp, struct lwp_avl_struct *node,
     }
 }
 
-static int _lwp_unmap_user_range(struct rt_lwp *lwp, void *va, size_t length)
+/* @parts: the parts of mapped files, for lwp_file_parts_close(), also on failure. */
+static int _lwp_unmap_user_range(struct rt_lwp *lwp, void *va, size_t length,
+                                 struct lwp_file_part **parts)
 {
     size_t current;
     size_t end;
     struct lwp_avl_struct *tail;
     int ret;
 
+    *parts = RT_NULL;
     if (!lwp || !va || ((size_t)va & ARCH_PAGE_MASK) || length == 0 ||
         (size_t)va > (size_t)-1 - length)
     {
@@ -389,7 +568,7 @@ static int _lwp_unmap_user_range(struct rt_lwp *lwp, void *va, size_t length)
 
     current = (size_t)va;
     end = current + length;
-    ret = lwp_unmap_user_range_prepare(lwp, current, end, &tail);
+    ret = lwp_unmap_user_range_prepare(lwp, current, end, &tail, parts);
     if (ret != 0)
     {
         lwp_map_area_node_free(tail);
@@ -434,12 +613,64 @@ static int _lwp_unmap_user_range(struct rt_lwp *lwp, void *va, size_t length)
 
 int lwp_unmap_user(struct rt_lwp *lwp, void *va)
 {
+    struct lwp_file_part part = { 0 };
     int ret;
 
     rt_mm_lock();
-    ret = _lwp_unmap_user(lwp, va);
+    ret = _lwp_unmap_user(lwp, va, &part);
     rt_mm_unlock();
+    if (part.map)
+    {
+        dfs_map_close(part.map, part.page, part.count);
+    }
     return ret;
+}
+
+/* The child of a fork maps the same pages. */
+static void *lwp_dup_user_file(struct rt_lwp *self_lwp, struct rt_lwp *new_lwp,
+                               const struct rt_mm_area_struct *ma)
+{
+    size_t count = ma->size / ARCH_PAGE_SIZE;
+    void **pages = (void **)rt_malloc(count * sizeof(*pages));
+    void *va;
+    size_t i;
+
+    if (!pages)
+    {
+        return RT_NULL;
+    }
+    for (i = 0; i < count; i++)
+    {
+        void *pa = rt_hw_mmu_v2p(&self_lwp->mmu_info, (char *)ma->addr + i * ARCH_PAGE_SIZE);
+
+        if (!pa)
+        {
+            while (i > 0)
+            {
+                rt_pages_free(pages[--i], 0);
+            }
+            rt_free(pages);
+            return RT_NULL;
+        }
+        pages[i] = (char *)pa - PV_OFFSET;
+        rt_page_ref_inc(pages[i], 0);
+    }
+    dfs_map_ref(ma->map);
+
+    rt_mm_lock();
+    va = _lwp_map_user_file(new_lwp, (void *)ma->addr, ma->map, ma->file_page, pages, count,
+                            ma->read_only);
+    rt_mm_unlock();
+    if (!va)
+    {
+        for (i = 0; i < count; i++)
+        {
+            rt_pages_free(pages[i], 0);
+        }
+        dfs_map_put(ma->map);
+    }
+    rt_free(pages);
+    return va;
 }
 
 int lwp_dup_user(struct lwp_avl_struct *ptree, void *arg)
@@ -494,6 +725,9 @@ int lwp_dup_user(struct lwp_avl_struct *ptree, void *arg)
                 }
                 va = (void *)ma->addr;
             }
+            break;
+        case MM_AREA_TYPE_FILE:
+            va = lwp_dup_user_file(self_lwp, new_lwp, ma);
             break;
         default:
             RT_ASSERT(0);
@@ -651,9 +885,104 @@ rt_base_t lwp_brk(void *addr)
     return ret;
 }
 
+#define PROT_WRITE     0x2
+#define PROT_EXEC      0x4
+#define MAP_SHARED     0x01
+#define MAP_TYPE       0x0f
+#define MAP_PRIVATE    0x02
+#define MAP_FIXED      0x10
 #define MAP_ANONYMOUS  0x20
 #define LWP_TLS_WORKAROUND_LENGTH_0 0x1b0
 #define LWP_TLS_WORKAROUND_LENGTH_1 0xb70
+
+/* A private mapping that can be written is a copy of the file as it is now. A
+ * private one that cannot shares the pages of the file, as a shared one does. */
+static void *lwp_mmap_file(struct rt_lwp *lwp, void *addr, size_t length, int prot,
+                           int flags, struct dfs_fd *file, off_t pgoffset)
+{
+    int map_type = flags & MAP_TYPE;
+    int writable = (prot & PROT_WRITE) != 0;
+    int copy = writable && map_type == MAP_PRIVATE;
+    struct lwp_file_part *parts = RT_NULL;
+    struct dfs_map *map;
+    void **pages;
+    void *va = RT_NULL;
+    size_t count, i;
+    int err;
+
+    if ((map_type != MAP_SHARED && map_type != MAP_PRIVATE) ||
+        length == 0 || length > (size_t)-1 - ARCH_PAGE_MASK)
+    {
+        return (void *)(rt_base_t)-EINVAL;
+    }
+    length = (length + ARCH_PAGE_MASK) & ~ARCH_PAGE_MASK;
+    count = length / ARCH_PAGE_SIZE;
+    /* Another address is only a hint. */
+    if (!(flags & MAP_FIXED))
+    {
+        addr = RT_NULL;
+    }
+    else if (((size_t)addr & ARCH_PAGE_MASK) || !lwp_user_range_valid(addr, length))
+    {
+        return (void *)(rt_base_t)-EINVAL;
+    }
+    if ((file->flags & O_ACCMODE) == O_WRONLY ||
+        (writable && !copy && (file->flags & O_ACCMODE) != O_RDWR))
+    {
+        return (void *)(rt_base_t)-EACCES;
+    }
+
+    err = dfs_map_open(file, pgoffset, count, writable && !copy, &map, &pages);
+    if (err < 0)
+    {
+        return (void *)(rt_base_t)err;
+    }
+
+    rt_mm_lock();
+    if (addr)
+    {
+        err = _lwp_unmap_user_range(lwp, addr, length, &parts);
+    }
+    if (err == 0)
+    {
+        va = copy ? lwp_map_user(lwp, addr, length, 0) :
+                    _lwp_map_user_file(lwp, addr, map, pgoffset, pages, count, !writable);
+    }
+    if (va && copy)
+    {
+        for (i = 0; i < count; i++)
+        {
+            lwp_data_put(&lwp->mmu_info, (char *)va + i * ARCH_PAGE_SIZE, pages[i], ARCH_PAGE_SIZE);
+        }
+    }
+    if (va && (prot & PROT_EXEC))
+    {
+        for (i = 0; i < count; i++)
+        {
+            char *page_va = (char *)va + i * ARCH_PAGE_SIZE;
+            void *pa = rt_hw_mmu_v2p(&lwp->mmu_info, page_va);
+
+            if (pa)
+            {
+                rt_hw_cpu_dcache_ops(RT_HW_CACHE_FLUSH, (char *)pa - PV_OFFSET, ARCH_PAGE_SIZE);
+            }
+            rt_hw_cpu_icache_ops(RT_HW_CACHE_INVALIDATE, page_va, ARCH_PAGE_SIZE);
+        }
+    }
+    rt_mm_unlock();
+    lwp_file_parts_close(parts, err == 0);
+    if (!va || copy)
+    {
+        for (i = 0; i < count; i++)
+        {
+            rt_pages_free(pages[i], 0);
+        }
+        dfs_map_close(map, pgoffset, count);
+    }
+    rt_free(pages);
+
+    return va ? va : (void *)(rt_base_t)(err < 0 ? err : -ENOMEM);
+}
 
 void* lwp_mmap2(void *addr, size_t length, int prot,
         int flags, int fd, off_t pgoffset)
@@ -661,13 +990,44 @@ void* lwp_mmap2(void *addr, size_t length, int prot,
     void *ret = (void *)-1;
     void *map_va;
 
-    if (fd == -1)
+    /* An anonymous mapping has no file, whatever fd is. */
+    if (fd == -1 || (flags & MAP_ANONYMOUS))
     {
-        rt_mm_lock();
-        if (length == LWP_TLS_WORKAROUND_LENGTH_0 ||
-            length == LWP_TLS_WORKAROUND_LENGTH_1)  /* TODO: workround for tls bug, by aozima, need fix asap. */
+        struct lwp_file_part *parts = RT_NULL;
+        int fixed = (flags & MAP_FIXED) != 0;
+        int err = 0;
+
+        if (length == 0 || length > (size_t)-1 - ARCH_PAGE_MASK ||
+            (fixed && (((size_t)addr & ARCH_PAGE_MASK) || !lwp_user_range_valid(addr, length))))
         {
-            ret = lwp_map_user(lwp_self(), addr, length + ARCH_PAGE_SIZE, 0);
+            return (void *)(rt_base_t)-EINVAL;
+        }
+
+        rt_mm_lock();
+        if (fixed)
+        {
+            /* In place of what is there. */
+            err = _lwp_unmap_user_range(lwp_self(), addr, (length + ARCH_PAGE_MASK) & ~ARCH_PAGE_MASK, &parts);
+        }
+        else
+        {
+            /* A hint only: another place if this one is taken. */
+            addr = (void *)((size_t)addr & ~ARCH_PAGE_MASK);
+            if (addr && (!lwp_user_range_valid(addr, length) ||
+                         !lwp_is_free(lwp_self(), (size_t)addr, length)))
+            {
+                addr = RT_NULL;
+            }
+        }
+
+        if (err != 0)
+        {
+            ret = RT_NULL;
+        }
+        else if (!fixed && (length == LWP_TLS_WORKAROUND_LENGTH_0 ||
+            length == LWP_TLS_WORKAROUND_LENGTH_1))  /* TODO: workround for tls bug, by aozima, need fix asap. */
+        {
+            ret = lwp_map_user(lwp_self(), RT_NULL, length + ARCH_PAGE_SIZE, 0);
             if (ret)
             {
                 map_va = ret;
@@ -678,19 +1038,25 @@ void* lwp_mmap2(void *addr, size_t length, int prot,
         else
         {
             ret = lwp_map_user(lwp_self(), addr, length, 0);
+            if (!ret && addr && !fixed)
+            {
+                ret = lwp_map_user(lwp_self(), RT_NULL, length, 0);
+            }
         }
         rt_mm_unlock();
+        lwp_file_parts_close(parts, err == 0);
 
         if (ret)
         {
             if ((flags & MAP_ANONYMOUS) != 0)
             {
-                rvv_memset(ret, 0, length);
+                /* The rest of the last page too: it was another program's. */
+                rvv_memset(ret, 0, (length + ARCH_PAGE_MASK) & ~ARCH_PAGE_MASK);
             }
         }
         else
         {
-            ret = (void *)(rt_base_t)-ENOMEM;
+            ret = (void *)(rt_base_t)(err < 0 ? err : -ENOMEM);
         }
     }
     else
@@ -705,9 +1071,18 @@ void* lwp_mmap2(void *addr, size_t length, int prot,
         {
             ret = (void *)(rt_base_t)-EBADF;
         }
-        else if (d->fnode->type != FT_DEVICE && d->fnode->type != FT_REGULAR)
+        else if (d->fnode->type == FT_REGULAR)
+        {
+            ret = lwp_mmap_file(lwp_self(), addr, length, prot, flags, d, pgoffset);
+        }
+        else if (d->fnode->type != FT_DEVICE)
         {
             ret = (void *)(rt_base_t)-ENODEV;
+        }
+        else if (flags & MAP_FIXED)
+        {
+            /* The drivers choose the address. */
+            ret = (void *)(rt_base_t)-EOPNOTSUPP;
         }
         else
         {
@@ -737,6 +1112,7 @@ int lwp_munmap(void *addr, size_t length)
 {
     struct rt_lwp *lwp;
     struct lwp_avl_struct *node;
+    struct lwp_file_part *parts = RT_NULL;
     int ret;
 
     if (!addr || length == 0 || length > (size_t)-1 - ARCH_PAGE_MASK)
@@ -768,9 +1144,89 @@ int lwp_munmap(void *addr, size_t length)
                 length = ma->size;
             }
         }
-        ret = _lwp_unmap_user_range(lwp, addr, length);
+        ret = _lwp_unmap_user_range(lwp, addr, length, &parts);
     }
     rt_mm_unlock();
+    lwp_file_parts_close(parts, ret == 0);
+
+    return ret;
+}
+
+#define MS_ASYNC       1
+#define MS_INVALIDATE  2
+#define MS_SYNC        4
+
+/* MS_ASYNC writes at once too, but leaves the file system's own buffers. */
+int lwp_msync(void *addr, size_t length, int flags)
+{
+    struct rt_lwp *lwp = lwp_self();
+    size_t current = (size_t)addr;
+    size_t end;
+    int ret = 0;
+
+    if (!lwp || (current & ARCH_PAGE_MASK) || length > (size_t)-1 - ARCH_PAGE_MASK ||
+        (flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) ||
+        (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC))
+    {
+        return -EINVAL;
+    }
+    if (length == 0)
+    {
+        return 0;
+    }
+    length = (length + ARCH_PAGE_MASK) & ~ARCH_PAGE_MASK;
+    if (!lwp_user_range_valid(addr, length))
+    {
+        return -ENOMEM;
+    }
+
+    end = current + length;
+    while (current < end)
+    {
+        struct lwp_avl_struct *node;
+        struct dfs_map *map = RT_NULL;
+        size_t stop = end;
+        size_t page = 0;
+
+        rt_mm_lock();
+        node = lwp_map_find(lwp->map_area, current);
+        if (node)
+        {
+            struct rt_mm_area_struct *ma = (struct rt_mm_area_struct *)node->data;
+
+            if (ma->addr + ma->size < stop)
+            {
+                stop = ma->addr + ma->size;
+            }
+            if (ma->map)
+            {
+                map = ma->map;
+                page = ma->file_page + (current - ma->addr) / ARCH_PAGE_SIZE;
+                dfs_map_ref(map);
+            }
+        }
+        else
+        {
+            /* Not mapped. What follows is still written. */
+            ret = ret ? ret : -ENOMEM;
+            node = lwp_map_find_next(lwp->map_area, current);
+            if (node && node->avl_key < stop)
+            {
+                stop = node->avl_key;
+            }
+        }
+        rt_mm_unlock();
+
+        if (map)
+        {
+            int err = dfs_map_sync(map, page, (stop - current) / ARCH_PAGE_SIZE,
+                                   (flags & MS_SYNC) != 0);
+
+            dfs_map_put(map);
+            ret = ret ? ret : err;
+        }
+        current = stop;
+    }
 
     return ret;
 }
@@ -899,7 +1355,7 @@ size_t lwp_put_to_user(void *dst, void *src, size_t size)
         if (!node)
             goto out;
         area = (struct rt_mm_area_struct *)node->data;
-        if (area->type == MM_AREA_TYPE_TEXT)
+        if (area->type == MM_AREA_TYPE_TEXT || area->read_only)
             goto out;
         area_end = (void *)(area->addr + area->size);
         if (area_end <= addr_start)

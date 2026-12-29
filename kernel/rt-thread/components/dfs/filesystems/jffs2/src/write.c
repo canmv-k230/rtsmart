@@ -133,7 +133,9 @@ struct jffs2_full_dnode *jffs2_write_dnode(struct jffs2_sb_info *c, struct jffs2
 			   seem corrupted, in which case the scan would skip over
 			   any node we write before the original intended end of 
 			   this node */
-			raw->flash_offset |= REF_OBSOLETE;
+			/* Not obsolete yet: a node that did reach the flash must be
+			   marked there too, else a remount finds it again */
+			raw->flash_offset |= REF_NORMAL;
 			jffs2_add_physical_node_ref(c, raw);
 			jffs2_mark_node_obsolete(c, raw);
 		} else {
@@ -278,9 +280,16 @@ struct jffs2_full_dirent *jffs2_write_dirent(struct jffs2_sb_info *c, struct jff
 			       sizeof(*rd)+namelen, flash_ofs, ret, retlen);
 		/* Mark the space as dirtied */
 		if (retlen) {
-			raw->next_in_ino = NULL;
-			raw->flash_offset |= REF_OBSOLETE;
+			/* Not obsolete yet: a node that did reach the flash must be
+			   marked there too, else a remount finds it again. If that
+			   fails, it stays in the list of the inode, where
+			   jffs2_garbage_collect_deletion_dirent() looks for it */
+			raw->flash_offset |= REF_NORMAL;
 			jffs2_add_physical_node_ref(c, raw);
+			spin_lock(&c->erase_completion_lock);
+			raw->next_in_ino = f->inocache->nodes;
+			f->inocache->nodes = raw;
+			spin_unlock(&c->erase_completion_lock);
 			jffs2_mark_node_obsolete(c, raw);
 		} else {
 			printk(KERN_NOTICE "Not marking the space at 0x%08x as dirty because the flash driver returned retlen zero\n", raw->flash_offset);
@@ -406,13 +415,8 @@ int jffs2_write_inode_range(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
 			break;
 		}
 		ret = jffs2_add_full_dnode_to_inode(c, f, fn);
-		if (f->metadata) {
-			jffs2_mark_node_obsolete(c, f->metadata->raw);
-			jffs2_free_full_dnode(f->metadata);
-			f->metadata = NULL;
-		}
 		if (ret) {
-			/* Eep */
+			/* Eep. The metadata node stays: it may be the only one. */
 			D1(printk(KERN_DEBUG "Eep. add_full_dnode_to_inode() failed in commit_write, returned %d\n", ret));
 			jffs2_mark_node_obsolete(c, fn->raw);
 			jffs2_free_full_dnode(fn);
@@ -420,6 +424,11 @@ int jffs2_write_inode_range(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
 			up(&f->sem);
 			jffs2_complete_reservation(c);
 			break;
+		}
+		if (f->metadata) {
+			jffs2_mark_node_obsolete(c, f->metadata->raw);
+			jffs2_free_full_dnode(f->metadata);
+			f->metadata = NULL;
 		}
 		up(&f->sem);
 		jffs2_complete_reservation(c);
@@ -532,6 +541,42 @@ int jffs2_do_create(struct jffs2_sb_info *c, struct jffs2_inode_info *dir_f, str
 }
 
 
+/* The dirent of dead_f, which can be NULL, is gone: deleted, or replaced by a rename */
+void jffs2_drop_link(struct jffs2_sb_info *c, struct jffs2_inode_info *dead_f)
+{
+	struct jffs2_full_dirent *fd;
+
+	/* Also catch the !f->inocache case, where there was a dirent
+	   pointing to an inode which didn't exist. */
+	if (dead_f && dead_f->inocache) {
+
+		down(&dead_f->sem);
+
+		if (S_ISDIR(OFNI_EDONI_2SFFJ(dead_f)->i_mode)) {
+			while (dead_f->dents) {
+				/* There can be only deleted ones */
+				fd = dead_f->dents;
+
+				dead_f->dents = fd->next;
+
+				if (fd->ino) {
+					printk(KERN_WARNING "Deleting inode #%u with active dentry \"%s\"->ino #%u\n",
+					       dead_f->inocache->ino, fd->name, fd->ino);
+				} else {
+					D1(printk(KERN_DEBUG "Removing deletion dirent for \"%s\" from dir ino #%u\n",
+						fd->name, dead_f->inocache->ino));
+				}
+				jffs2_mark_node_obsolete(c, fd->raw);
+				jffs2_free_full_dirent(fd);
+			}
+		}
+
+		dead_f->inocache->nlink--;
+		/* NB: Caller must set inode nlink if appropriate */
+		up(&dead_f->sem);
+	}
+}
+
 int jffs2_do_unlink(struct jffs2_sb_info *c, struct jffs2_inode_info *dir_f,
 		    const char *name, int namelen, struct jffs2_inode_info *dead_f)
 {
@@ -610,35 +655,7 @@ int jffs2_do_unlink(struct jffs2_sb_info *c, struct jffs2_inode_info *dir_f,
 	}
 
 	/* dead_f is NULL if this was a rename not a real unlink */
-	/* Also catch the !f->inocache case, where there was a dirent
-	   pointing to an inode which didn't exist. */
-	if (dead_f && dead_f->inocache) { 
-
-		down(&dead_f->sem);
-
-		if (S_ISDIR(OFNI_EDONI_2SFFJ(dead_f)->i_mode)) {
-			while (dead_f->dents) {
-				/* There can be only deleted ones */
-				fd = dead_f->dents;
-				
-				dead_f->dents = fd->next;
-				
-				if (fd->ino) {
-					printk(KERN_WARNING "Deleting inode #%u with active dentry \"%s\"->ino #%u\n",
-					       dead_f->inocache->ino, fd->name, fd->ino);
-				} else {
-					D1(printk(KERN_DEBUG "Removing deletion dirent for \"%s\" from dir ino #%u\n",
-						fd->name, dead_f->inocache->ino));
-				}
-				jffs2_mark_node_obsolete(c, fd->raw);
-				jffs2_free_full_dirent(fd);
-			}
-		}
-
-		dead_f->inocache->nlink--;
-		/* NB: Caller must set inode nlink if appropriate */
-		up(&dead_f->sem);
-	}
+	jffs2_drop_link(c, dead_f);
 
 	jffs2_complete_reservation(c);
 

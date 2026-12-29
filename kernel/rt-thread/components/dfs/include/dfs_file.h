@@ -44,6 +44,7 @@ struct dfs_fnode
     char *path;                  /* Name (below mount point) */
     char *fullpath;              /* Full path is hash key */
     int ref_count;               /* Descriptor reference count */
+    uint32_t fs_id;              /* fs->id at the first open: fs may have been unmounted since */
     rt_list_t list;              /* The node of fnode hash table */
 
     struct dfs_filesystem *fs;
@@ -56,8 +57,10 @@ struct dfs_fnode
     /* Backend opens and closes run without the fnode lock, serialized per
      * path by these fields, which the fnode lock guards (dfs_file.c). busy is
      * DFS_FNODE_OPENING while the first open of the path runs and
-     * DFS_FNODE_CLOSING while a close runs, in busy_owner; opens and closes
-     * wait for it. opening counts later opens in flight, at most one thread's
+     * DFS_FNODE_CLOSING while a close or an unlink runs, DFS_FNODE_MOVING
+     * while it or a folder above is renamed, or DFS_FNODE_REPLACING while
+     * another file gets its name, in busy_owner; opens and closes wait
+     * for it. opening counts later opens in flight, at most one thread's
      * (nested opens of the path by that thread); other opens and closes
      * wait for them, as a backend tells its last close from ref_count, and
      * close_waiting counts those closes, which new later opens wait behind.
@@ -67,17 +70,25 @@ struct dfs_fnode
     uint16_t close_waiting;
     struct rt_thread *busy_owner;
     /* POSIX record locks (fcntl F_SETLK...), guarded by the fnode lock.
-     * Last: every fnode is allocated zeroed, by DFS, sockets and channels. */
+     * From here on last: every fnode is allocated zeroed, by DFS, sockets
+     * and channels. */
     struct dfs_flock *locks;
+    struct dfs_map *map;         /* its pages while it is mapped (dfs_mmap.c) */
+    int map_error;               /* pages were lost when they were unmapped, for the next fsync() */
+    uint32_t changing;           /* writes and resizes in flight that began without a map */
+    struct dfs_old_name *old_names; /* that it had before a rename */
 };
 
-/* fnode->flags: unlink()ed while open. The name is gone for opens and
- * stat(); the backend unlink runs at the last close (FAT cannot delete an
- * open file). Guarded by the fnode lock. */
+/* fnode->flags: unlink()ed while open, or replaced by a rename(). The name is
+ * gone for opens, stat() and listings; the backend unlink runs at the last
+ * close (FAT cannot delete an open file). Until then the backend has the file under fnode->path, another
+ * one once the name is needed again. Guarded by the fnode lock. */
 #define DFS_FNODE_F_UNLINKED 0x1
 
 #define DFS_FNODE_OPENING 1
 #define DFS_FNODE_CLOSING 2
+#define DFS_FNODE_MOVING  3
+#define DFS_FNODE_REPLACING 4
 
 struct dfs_fd
 {
@@ -137,6 +148,8 @@ int dfs_file_getdents(struct dfs_fd *fd, struct dirent *dirp, size_t nbytes);
 int dfs_file_unlink(const char *path);
 int dfs_file_write(struct dfs_fd *fd, const void *buf, size_t len);
 int dfs_file_flush(struct dfs_fd *fd);
+/* sync(): as fsync() of every file that is open now, in any process. */
+void dfs_file_sync_all(void);
 off_t dfs_file_lseek(struct dfs_fd *fd, off_t offset);
 
 int dfs_file_stat(const char *path, struct stat *buf);

@@ -16,6 +16,11 @@
  * option, so this size has a great impact on reading/writing speed */
 #define CONFIG_JFFS2_PAGE_SHIFT  12  /* (1<<12) 4096bytes*/
 
+/* Memory for data that is read in pieces smaller than a node, for each volume */
+#ifndef RT_JFFS2_READ_CACHE_KB
+#define RT_JFFS2_READ_CACHE_KB 0
+#endif
+
 /* jffs2 support relative dir, command "ls" will get
  * +-------------------------------+
  * |   finsh>>ls("/")              |

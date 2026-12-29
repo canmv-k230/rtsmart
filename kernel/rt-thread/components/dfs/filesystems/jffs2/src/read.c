@@ -19,6 +19,7 @@
 #include <linux/compiler.h>
 #include "nodelist.h"
 #include "compr.h"
+#include <dfs_cache.h>
 
 int jffs2_read_dnode(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
 		     struct jffs2_full_dnode *fd, unsigned char *buf,
@@ -29,7 +30,19 @@ int jffs2_read_dnode(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
 	uint32_t crc;
 	unsigned char *decomprbuf = NULL;
 	unsigned char *readbuf = NULL;
+	struct dfs_cache_line *line = NULL;	/* The data goes there */
 	int ret = 0,i=0;
+
+	/* Nodes do not change. A new one can only be at the same place after an
+	   erase, see jffs2_flash_erase(). */
+	if (c->read_cache) {
+		line = dfs_cache_find(c->read_cache, ref_offset(fd->raw));
+		if (line) {
+			dfs_cache_use(c->read_cache, line);
+			memcpy(buf, line->data + ofs, len);
+			return 0;
+		}
+	}
 
 	ri = jffs2_alloc_raw_inode();
 	if (!ri)
@@ -85,9 +98,18 @@ int jffs2_read_dnode(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
 	   Reading whole node and it's compressed - read into comprbuf, check CRC and decompress to buffer provided
 	   Reading partial node and it's uncompressed - read into readbuf, check CRC, and copy
 	   Reading partial node and it's compressed - read into readbuf, check checksum, decompress to decomprbuf and copy
+	   The buffer for a partial node is a line of the cache, for the reads of its other parts, or allocated if there is none.
 	*/
+	if (c->read_cache && len < je32_to_cpu(ri->dsize) &&
+	    max(je32_to_cpu(ri->csize), je32_to_cpu(ri->dsize)) <= c->read_cache->line_size) {
+		line = dfs_cache_victim(c->read_cache, NULL, 0);
+		if (line)
+			dfs_cache_evict(c->read_cache, line);
+	}
 	if (ri->compr == JFFS2_COMPR_NONE && len == je32_to_cpu(ri->dsize)) {
 		readbuf = buf;
+	} else if (ri->compr == JFFS2_COMPR_NONE && line) {
+		readbuf = line->data;
 	} else {
 		readbuf = kmalloc(je32_to_cpu(ri->csize), GFP_KERNEL);
 		if (!readbuf) {
@@ -96,7 +118,9 @@ int jffs2_read_dnode(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
 		}
 	}
 	if (ri->compr != JFFS2_COMPR_NONE) {
-		if (len < je32_to_cpu(ri->dsize)) {
+		if (line) {
+			decomprbuf = line->data;
+		} else if (len < je32_to_cpu(ri->dsize)) {
 			decomprbuf = kmalloc(je32_to_cpu(ri->dsize), GFP_KERNEL);
 			if (!decomprbuf) {
 				ret = -ENOMEM;
@@ -148,11 +172,15 @@ int jffs2_read_dnode(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
 	if (len < je32_to_cpu(ri->dsize)) {
 		memcpy(buf, decomprbuf+ofs, len);
 	}
+	if (line) {
+		dfs_cache_fill(c->read_cache, line, ref_offset(fd->raw));
+		dfs_cache_use(c->read_cache, line);
+	}
  out_decomprbuf:
-	if(decomprbuf != buf && decomprbuf != readbuf)
+	if(decomprbuf != buf && decomprbuf != readbuf && !line)
 		kfree(decomprbuf);
  out_readbuf:
-	if(readbuf != buf)
+	if(readbuf != buf && !(line && readbuf == line->data))
 		kfree(readbuf);
  out_ri:
 	jffs2_free_raw_inode(ri);

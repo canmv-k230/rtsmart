@@ -281,32 +281,22 @@ int jffs2_rmdir (struct _inode *dir_i, struct _inode *d_inode, const unsigned ch
 	return jffs2_unlink(dir_i, d_inode, d_name);
 }
 
+/* victim: what has the new name until now, or NULL. The caller has checked that both
+   are folders, or none. */
 int jffs2_rename (struct _inode *old_dir_i, struct _inode *d_inode, const unsigned char *old_d_name,
-		  struct _inode *new_dir_i, const unsigned char *new_d_name)
+		  struct _inode *new_dir_i, const unsigned char *new_d_name, struct _inode *victim)
 {
 	int ret;
 	struct jffs2_sb_info *c = JFFS2_SB_INFO(old_dir_i->i_sb);
 	struct jffs2_inode_info *victim_f = NULL;
 	uint8_t type;
 
-#if 0 /* FIXME -- this really doesn't belong in individual file systems. 
-	 The fileio code ought to do this for us, or at least part of it */
-	if (new_dentry->d_inode) {
-		if (S_ISDIR(d_inode->i_mode) && 
-		    !S_ISDIR(new_dentry->d_inode->i_mode)) {
-			/* Cannot rename directory over non-directory */
-			return -EINVAL;
-		}
+	if (victim) {
+		victim_f = JFFS2_INODE_INFO(victim);
 
-		victim_f = JFFS2_INODE_INFO(new_dentry->d_inode);
-
-		if (S_ISDIR(new_dentry->d_inode->i_mode)) {
+		if (S_ISDIR(victim->i_mode)) {
 			struct jffs2_full_dirent *fd;
 
-			if (!S_ISDIR(d_inode->i_mode)) {
-				/* Cannot rename non-directory over directory */
-				return -EINVAL;
-			}
 			down(&victim_f->sem);
 			for (fd = victim_f->dents; fd; fd = fd->next) {
 				if (fd->ino) {
@@ -317,14 +307,14 @@ int jffs2_rename (struct _inode *old_dir_i, struct _inode *d_inode, const unsign
 			up(&victim_f->sem);
 		}
 	}
-#endif
 
 	/* XXX: We probably ought to alloc enough space for
 	   both nodes at the same time. Writing the new link, 
 	   then getting -ENOSPC, is quite bad :)
 	*/
 
-	/* Make a hard link */
+	/* Make a hard link. The new dirent takes the place of the victim's: if there
+	   is no space for it, or the power goes, the victim is still there */
 	
 	/* XXX: This is ugly */
 	type = (d_inode->i_mode & S_IFMT) >> 12;
@@ -340,13 +330,9 @@ int jffs2_rename (struct _inode *old_dir_i, struct _inode *d_inode, const unsign
 
 	if (victim_f) {
 		/* There was a victim. Kill it off nicely */
-		/* Don't oops if the victim was a dirent pointing to an
-		   inode which didn't exist. */
-		if (victim_f->inocache) {
-			down(&victim_f->sem);
-			victim_f->inocache->nlink--;
-			up(&victim_f->sem);
-		}
+		jffs2_drop_link(c, victim_f);
+		if (victim_f->inocache)
+			victim->i_nlink = victim_f->inocache->nlink;
 	}
 
 	/* Unlink the original */

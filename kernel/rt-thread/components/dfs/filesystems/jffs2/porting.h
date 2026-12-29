@@ -27,5 +27,8 @@ extern struct cyg_fstab_entry jffs2_fste;
 
 time_t jffs2_get_timestamp(void);
 void jffs2_get_info_from_sb(void * data, struct jffs2_fs_info * info);
+/* Cuts a file off at @size, which is less than it has. @node is the f_data of its
+ * cyg_file. Returns 0 or a positive error. */
+int jffs2_cut_file(void * node, unsigned size);
 
 #endif

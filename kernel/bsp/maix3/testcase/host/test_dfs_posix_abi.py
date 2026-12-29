@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check what the DFS POSIX layer gives musl user space, on tmpfs and devfs.
 
-Compiles the production dfs/src/dfs.c, dfs_file.c, dfs_posix.c,
+Compiles the production dfs/src/dfs.c, dfs_file.c, dfs_common.c, dfs_posix.c,
 filesystems/devfs/devfs.c and filesystems/tmpfs/dfs_tmpfs.c unmodified
 against the RT-Thread stubs of test_dfs_close.py, with tmpfs mounted at /tmp.
 The kernel's POSIX entry points are renamed (k_open, k_stat, ...) so they do
@@ -24,17 +24,21 @@ not interpose on the host C library.
 - A close-on-exec close that fails at exec is retried later, not dropped.
 - dup()/dup2() errors are negative errnos, not -1 (EPERM in user space).
 - fdt_close_on_exec() closes exactly the close-on-exec slots.
-- rename() replaces an existing file, refuses an open target, and does not
-  replace a directory; rmdir() of a file is ENOTDIR.
+- rename() replaces an existing file, also one that is open: who has it open
+  keeps the old file, without a name. A file does not replace a directory
+  (EISDIR) nor the other way round (ENOTDIR); rmdir() of a file is ENOTDIR.
 - getcwd() of a too-small buffer is ERANGE, never an unterminated string.
-- unlink() of an open file succeeds; the name is gone at once and the file
-  at the last close.
+- unlink() of an open file succeeds; the name is gone at once, and free for
+  another file, and the file is gone at the last close. A user's file with a
+  name like the hidden ones (~DFSLEFT.000) is listed and never deleted.
+- chdir() of one thread and open() of another do not deadlock.
 - Directory positions: lseek() to an entry's end position resumes at the next
   entry (seekdir()), per open file, on tmpfs and devfs; getdents of a file is
   ENOTDIR.
 - access() checks its mode argument; O_TMPFILE is EOPNOTSUPP.
 - POSIX record locks: conflicts (EAGAIN), F_GETLK, F_SETLKW waiting and
-  EDEADLK, range splitting, release on any close, EBADF/EINVAL.
+  EDEADLK, range splitting, release on any close, EBADF/EINVAL, EOVERFLOW for
+  a range past the largest off_t.
 Run with python3 -B kernel/bsp/maix3/testcase/host/test_dfs_posix_abi.py.
 """
 from pathlib import Path
@@ -88,8 +92,10 @@ CASES = r"""
 
 void test_mount_tmpfs(void);
 void test_set_cwd(const char *p);
+int test_fs_users(void);
 
 static int failures;
+static volatile int other_result, other_done;
 #define CHECK(x) do { if (!(x)) { failures++; fprintf(stderr, "%s:%d: CHECK(%s) failed, errno=%d\n", __FILE__, __LINE__, #x, (int)rt_get_errno()); } } while (0)
 /* The kernel reports -1 with a negative errno in rt_get_errno(). */
 #define ERR(call, e) ((call) == -1 && rt_get_errno() == -(e))
@@ -201,6 +207,18 @@ static unsigned char dtype_of(const char *dir, const char *name)
     return t;
 }
 
+/* How many names begin with @prefix */
+static int entries(const char *dir, const char *prefix)
+{
+    struct dirent e;
+    int fd = k_open(dir, O_RDONLY | O_DIRECTORY, 0), n = 0;
+
+    while (dfs_file_getdents(fd_get(fd), &e, sizeof(e)) == (int)sizeof(e))
+        n += strncmp(e.d_name, prefix, strlen(prefix)) == 0;
+    k_close(fd);
+    return n;
+}
+
 static void test_getdents_types(void)
 {
     CHECK(dtype_of("/tmp", "a") == DT_REG);
@@ -228,6 +246,9 @@ static void test_lseek(void)
     k_close(fd);
     fd = k_open("/dev/chr0", O_RDWR, 0);           /* driver fops without lseek */
     CHECK(ERR(k_lseek(fd, 0, SEEK_CUR), ESPIPE));
+    k_close(fd);
+    fd = k_open("/dev", O_RDONLY | O_DIRECTORY, 0); /* a folder: no positions past 2 GiB */
+    CHECK(ERR(k_lseek(fd, 2147483648, SEEK_SET), EOVERFLOW) && k_lseek(fd, 0, SEEK_CUR) == 0);
     k_close(fd);
 }
 
@@ -320,6 +341,7 @@ static void test_exec_close_retry(void)
 static void test_rename_rmdir(void)
 {
     char buf[8] = {0};
+    struct stat st;
     int fd = k_open("/tmp/new", O_CREAT | O_WRONLY | O_TRUNC, 0);
     CHECK(k_write(fd, "NEW", 3) == 3);
     k_close(fd);
@@ -329,12 +351,26 @@ static void test_rename_rmdir(void)
     CHECK(k_rename("/tmp/new", "/tmp/old") == 0);   /* replaces */
     fd = k_open("/tmp/old", O_RDONLY, 0);
     CHECK(k_read(fd, buf, sizeof(buf)) == 3 && memcmp(buf, "NEW", 3) == 0);
-    /* an open target is not replaced */
+    /* An open target is replaced too, and its descriptor keeps the old file. */
     int src = k_open("/tmp/src", O_CREAT | O_WRONLY, 0);
+    CHECK(k_write(src, "source", 6) == 6);
     k_close(src);
-    CHECK(ERR(k_rename("/tmp/src", "/tmp/old"), EBUSY));
-    k_close(fd);
-    CHECK(ERR(k_rename("/tmp/src", "/tmp/d"), EEXIST)); /* not over a directory */
+    CHECK(k_rename("/tmp/src", "/tmp/old") == 0);
+    CHECK(ERR(k_stat("/tmp/src", &st), ENOENT));
+    memset(buf, 0, sizeof(buf));
+    CHECK(k_lseek(fd, 0, SEEK_SET) == 0 && k_read(fd, buf, sizeof(buf)) == 3 && memcmp(buf, "NEW", 3) == 0);
+    CHECK(k_fstat(fd, &st) == 0 && st.st_nlink == 0 && st.st_size == 3);
+    src = k_open("/tmp/old", O_RDONLY, 0);
+    CHECK(k_read(src, buf, sizeof(buf)) == 6 && memcmp(buf, "source", 6) == 0);
+    k_close(src);
+    CHECK(k_close(fd) == 0);                        /* deletes the old file only */
+    CHECK(k_stat("/tmp/old", &st) == 0 && st.st_size == 6);
+
+    k_close(k_open("/tmp/src", O_CREAT | O_WRONLY, 0));
+    CHECK(ERR(k_rename("/tmp/src", "/tmp/d"), EISDIR));
+    CHECK(ERR(k_rename("/tmp/d", "/tmp/src"), ENOTDIR));
+    CHECK(k_stat("/tmp/src", &st) == 0 && S_ISREG(st.st_mode));
+    CHECK(k_stat("/tmp/d", &st) == 0 && S_ISDIR(st.st_mode));
     CHECK(ERR(k_rmdir("/tmp/src"), ENOTDIR));
     CHECK(k_unlink("/tmp/src") == 0);
 }
@@ -371,29 +407,92 @@ static void test_unlink_open(void)
     k_close(fd);
     CHECK(k_unlink("/tmp/u") == 0);
 
-    /* fstat of an unlinked open file: st_nlink 0. Renaming onto the name is
-     * EBUSY, from it ENOENT. Creating it again revives the open file and
-     * cancels the delete ("unlink; fopen(name, "w")"). */
+    /* fstat of an unlinked open file: st_nlink 0. Its name is free: renaming
+     * from it is ENOENT, and creating it ("unlink; fopen(name, "w")") or
+     * renaming onto it makes another file. */
     fd = k_open("/tmp/u", O_CREAT | O_RDWR | O_TRUNC, 0);
     CHECK(k_write(fd, "old", 3) == 3);
-    k_close(k_open("/tmp/src", O_CREAT | O_WRONLY, 0));
     CHECK(k_unlink("/tmp/u") == 0);
     CHECK(k_fstat(fd, &st) == 0 && st.st_nlink == 0);
-    CHECK(ERR(k_rename("/tmp/src", "/tmp/u"), EBUSY));
     CHECK(ERR(k_rename("/tmp/u", "/tmp/v"), ENOENT));
     int again = k_open("/tmp/u", O_CREAT | O_WRONLY | O_TRUNC, 0);
-    CHECK(again >= 0 && k_write(again, "new", 3) == 3);
-    CHECK(k_fstat(fd, &st) == 0 && st.st_nlink == 1);
+    CHECK(again >= 0 && k_write(again, "other", 5) == 5);
+    CHECK(k_fstat(again, &st) == 0 && st.st_nlink == 1 && st.st_size == 5);
+    CHECK(k_fstat(fd, &st) == 0 && st.st_nlink == 0 && st.st_size == 3);
+    CHECK(k_lseek(fd, 0, SEEK_SET) == 0 && k_read(fd, buf, 8) == 3 && !memcmp(buf, "old", 3));
     k_close(again);
-    k_close(fd);
-    CHECK(k_stat("/tmp/u", &st) == 0 && st.st_size == 3);  /* not deleted */
-    k_unlink("/tmp/u");
-    k_unlink("/tmp/src");
+    CHECK(k_close(fd) == 0);                               /* deletes the old file only */
+    CHECK(k_stat("/tmp/u", &st) == 0 && st.st_size == 5);
+
+    fd = k_open("/tmp/u", O_RDWR, 0);
+    k_close(k_open("/tmp/src", O_CREAT | O_WRONLY, 0));
+    CHECK(k_unlink("/tmp/u") == 0);
+    CHECK(k_rename("/tmp/src", "/tmp/u") == 0);
+    CHECK(k_stat("/tmp/u", &st) == 0 && st.st_size == 0);
+    CHECK(k_lseek(fd, 0, SEEK_SET) == 0 && k_read(fd, buf, 8) == 5 && !memcmp(buf, "other", 5));
+    CHECK(k_close(fd) == 0);
+    CHECK(k_stat("/tmp/u", &st) == 0 && st.st_size == 0);
+    CHECK(k_unlink("/tmp/u") == 0);
+    CHECK(ERR(k_stat("/tmp/src", &st), ENOENT));
 
     /* A device's name never goes into hiding: EBUSY while it is open. */
     fd = k_open("/dev/chr0", O_RDWR, 0);
     CHECK(ERR(k_unlink("/dev/chr0"), EBUSY));
     k_close(fd);
+}
+
+/* The names that unlink() of an open file uses are no reserved ones: a file
+ * that somebody gave such a name is listed, and never deleted. */
+static void test_unlink_names(void)
+{
+    char p[32], buf[8] = {0};
+    struct stat st;
+    int fd;
+
+    for (int i = 0; i < 3; i++)
+    {
+        snprintf(p, sizeof(p), "/tmp/~DFSLEFT.%03X", i);
+        fd = k_open(p, O_CREAT | O_WRONLY, 0);
+        CHECK(fd >= 0 && k_write(fd, "mine", 4) == 4);
+        k_close(fd);
+    }
+    fd = k_open("/tmp/u", O_CREAT | O_RDWR, 0);
+    CHECK(k_write(fd, "open", 4) == 4);
+    CHECK(k_unlink("/tmp/u") == 0);
+    CHECK(entries("/tmp", "~DFSLEFT.") == 3 && entries("/tmp", "u") == 0);
+    CHECK(k_lseek(fd, 0, SEEK_SET) == 0 && k_read(fd, buf, 8) == 4 && !memcmp(buf, "open", 4));
+    CHECK(k_close(fd) == 0);
+    CHECK(entries("/tmp", "~DFSLEFT.") == 3);
+    for (int i = 0; i < 3; i++)
+    {
+        snprintf(p, sizeof(p), "/tmp/~DFSLEFT.%03X", i);
+        CHECK(k_stat(p, &st) == 0 && st.st_size == 4);
+        CHECK(k_unlink(p) == 0);
+    }
+    CHECK(entries("/tmp", "~DFSLEFT.") == 0);
+}
+
+/* chdir() and open() of two threads take their locks in the same order. */
+static void other_chdir(void)
+{
+    for (int i = 0; i < 3000; i++)
+        if (k_chdir("/tmp/d") != 0) other_result = -1;
+    other_done = 1;
+}
+
+static void test_chdir_open(void)
+{
+    other_result = other_done = 0;
+    test_run_on_worker(other_chdir);
+    for (int i = 0; i < 3000 || !other_done; i++)
+    {
+        int fd = k_open("/tmp/d/f", O_CREAT | O_RDWR, 0);
+        CHECK(fd >= 0);
+        k_close(fd);
+    }
+    CHECK(test_worker_wait(2000) && other_result == 0);
+    CHECK(k_unlink("/tmp/d/f") == 0);
+    test_set_cwd("/tmp");
 }
 
 /* Directory positions: lseek() to the position after an entry resumes at the
@@ -473,7 +572,6 @@ static void test_access_tmpfile(void)
 
 /* POSIX record locks between two owners (threads stand for processes). */
 static int lock_fd;
-static volatile int other_result, other_done;
 static struct flock want;
 
 static int lk(int fd, int cmd, short type, off_t start, off_t len)
@@ -564,6 +662,18 @@ static void test_record_locks(void)
     CHECK(ERR(lk(fd2, F_SETLK, F_WRLCK, 0, 1), EBADF));
     CHECK(ERR(lk(fd2, F_SETLK, 99, 0, 1), EINVAL));
     k_close(fd2);
+
+    /* Ranges at the ends of what off_t holds, and past them. */
+    CHECK(ERR(lk(fd, F_SETLK, F_WRLCK, INT64_MAX, 2), EOVERFLOW));
+    CHECK(ERR(lk(fd, F_SETLK, F_WRLCK, 2, INT64_MAX), EOVERFLOW));
+    CHECK(ERR(lk(fd, F_SETLK, F_WRLCK, -1, 1), EINVAL));
+    CHECK(ERR(lk(fd, F_SETLK, F_WRLCK, 1, -2), EINVAL));
+    CHECK(ERR(lk(fd, F_SETLK, F_WRLCK, 1, INT64_MIN), EINVAL));
+    CHECK(lk(fd, F_SETLK, F_WRLCK, INT64_MAX, 1) == 0);
+    CHECK(lk(fd, F_SETLK, F_WRLCK, 1, INT64_MAX) == 0);
+    CHECK(lk(fd, F_SETLK, F_WRLCK, 2, -2) == 0);            /* [0, 1] */
+    q = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_CUR, .l_start = INT64_MAX, .l_len = 1 };
+    CHECK(k_lseek(fd, 1, SEEK_SET) == 1 && ERR(k_fcntl(fd, TAG(F_SETLK), &q), EOVERFLOW));
     k_close(fd);
     k_unlink("/tmp/lk");
 }
@@ -589,6 +699,8 @@ int main(int argc, char **argv)
     RUN(exec_close_retry);
     RUN(rename_rmdir);
     RUN(unlink_open);
+    RUN(unlink_names);
+    RUN(chdir_open);
     RUN(dir_positions);
     RUN(access_tmpfile);
     RUN(record_locks);
@@ -596,6 +708,7 @@ int main(int argc, char **argv)
     rngdev.type = RT_Device_Class_Char; rngdev.ops = &rng_ops;
     test_register_device(&rngdev, "hwrng");
     RUN(device_read_error);
+    CHECK(test_fs_users() == 0);
     if (failures)
     {
         fprintf(stderr, "%u check(s) failed\n", failures);
@@ -617,6 +730,8 @@ def build(directory, dfs_root=base.DFS):
         '    return strncmp(path, "/dev", 4) == 0 ? &devfs : RT_NULL;\n}',
         'struct dfs_filesystem *test_tmpfs(void);\n'
         'struct dfs_filesystem *dfs_filesystem_lookup(const char *path)\n{\n'
+        '    dfs_lock();     /* as the production one, for test_chdir_open() */\n'
+        '    dfs_unlock();\n'
         '    if (strncmp(path, "/tmp", 4) == 0) return test_tmpfs();\n'
         '    return strncmp(path, "/dev", 4) == 0 ? &devfs : RT_NULL;\n}')
     assert env != base.ENV, "dfs_filesystem_lookup stub changed"
@@ -642,6 +757,9 @@ def build(directory, dfs_root=base.DFS):
     sources = [dfs_root / "src/dfs.c", dfs_root / "src/dfs_file.c", dfs_root / "src/dfs_posix.c",
                dfs_root / "filesystems/devfs/devfs.c", dfs_root / "filesystems/tmpfs/dfs_tmpfs.c",
                build_dir / "env.c", build_dir / "test.c"]
+    common = dfs_root / "src/dfs_common.c"
+    if common.exists():                 # not in a dfs tree from before it
+        sources.append(common)
     cc = [os.environ.get("CC", "cc"), "-std=gnu11", "-D_GNU_SOURCE", "-Wall", "-g",
           "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
           "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-pthread",

@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include <rtdevice.h>
+#include <dfs_cache.h>
 
 //--------------------------------------------
 cyg_mtab_entry *cyg_cdir_mtab_entry = NULL;
@@ -564,11 +565,14 @@ int jffs2_mount(cyg_fstab_entry * fste, cyg_mtab_entry * mte)
 		jffs2_sb->s_root->i_cache_next = NULL;
 		jffs2_sb->s_root->i_count = 1;	// Ensures the root inode is always in ram until umount
 
-		D2(printf("jffs2_mount erasing pending blocks\n"));
-#ifdef CYGOPT_FS_JFFS2_WRITE
-		if (!jffs2_is_readonly(c))
-		    jffs2_erase_pending_blocks(c,0);
+#if RT_JFFS2_READ_CACHE_KB > 0
+		// Without memory for it, the volume works without a cache
+		c->read_cache = dfs_cache_create(PAGE_CACHE_SIZE, RT_JFFS2_READ_CACHE_KB * 1024 / PAGE_CACHE_SIZE);
 #endif
+
+		/* The scan leaves blocks to be erased. Writes erase them one by one when
+		 * they need space, as after deletions. Doing it here would delay the
+		 * mount by the erase time of each, half a minute for 12 MB of NOR. */
 #ifdef CYGOPT_FS_JFFS2_GCTHREAD
 		jffs2_start_garbage_collect_thread(c);
 #endif
@@ -652,6 +656,7 @@ static int jffs2_umount(cyg_mtab_entry * mte)
 		// Clean up the super block and root inode
 		jffs2_free_ino_caches(c);
 		jffs2_free_raw_node_refs(c);
+		dfs_cache_delete(c->read_cache);
 		rt_free(c->blocks);
 		rt_free(c->inocache_list);
 		rt_free(jffs2_sb);
@@ -935,20 +940,11 @@ static int jffs2_ops_rename(cyg_mtab_entry * mte, cyg_dir dir1,
 			err = ENOTDIR;
 			goto out;
 		}
-
-		// Now delete the destination directory entry
-		/* Er, what happened to atomicity of rename()? */
-		err = -jffs2_unlink(ds2.dir, ds2.node, ds2.name);
-
-		if (err != 0)
-			goto out;
-
 	}
-	// Now we know that there is no clashing node at the destination,
-	// make a new direntry at the destination and delete the old entry
-	// at the source.
+	// Make a new direntry at the destination, which replaces the one that
+	// is there, and delete the old entry at the source.
 
-	err = -jffs2_rename(ds1.dir, ds1.node, ds1.name, ds2.dir, ds2.name);
+	err = -jffs2_rename(ds1.dir, ds1.node, ds1.name, ds2.dir, ds2.name, ds2.node);
 
 	// Update directory times
 	if (!err)
@@ -957,7 +953,7 @@ static int jffs2_ops_rename(cyg_mtab_entry * mte, cyg_dir dir1,
 		    ds2.dir->i_ctime = ds2.dir->i_mtime = jffs2_get_timestamp();
  out:
 	jffs2_iput(ds1.dir);
-	if (S_ISDIR(ds1.node->i_mode)) {
+	if (!err && S_ISDIR(ds1.node->i_mode)) {
 		/* Renamed a directory to elsewhere... so fix up its
 		   i_parent pointer and the i_counts of its old and
 		   new parents. */
@@ -1321,17 +1317,17 @@ static int jffs2_extend_file (struct _inode *inode, struct jffs2_raw_inode *ri,
 		return ret;
 	}
 	ret = jffs2_add_full_dnode_to_inode(c, f, fn);
-	if (f->metadata) {
-		jffs2_mark_node_obsolete(c, f->metadata->raw);
-		jffs2_free_full_dnode(f->metadata);
-		f->metadata = NULL;
-	}
 	if (ret) {
 		D1(printk(KERN_DEBUG "Eep. add_full_dnode_to_inode() failed in prepare_write, returned %d\n", ret));
 		jffs2_mark_node_obsolete(c, fn->raw);
 		jffs2_free_full_dnode(fn);
 		up(&f->sem);
 		return ret;
+	}
+	if (f->metadata) {
+		jffs2_mark_node_obsolete(c, f->metadata->raw);
+		jffs2_free_full_dnode(f->metadata);
+		f->metadata = NULL;
 	}
 	inode->i_size = offset;
 	up(&f->sem);
@@ -1414,6 +1410,7 @@ static int jffs2_fo_write(struct CYG_FILE_TAG *fp, struct CYG_UIO_TAG *uio)
 	struct jffs2_raw_inode ri;
 	struct jffs2_inode_info *f = JFFS2_INODE_INFO(inode);
 	struct jffs2_sb_info *c = JFFS2_SB_INFO(inode->i_sb);
+	off_t start;
 	int i;
 
 	// If the APPEND mode bit was supplied, force all writes to
@@ -1440,6 +1437,7 @@ static int jffs2_fo_write(struct CYG_FILE_TAG *fp, struct CYG_UIO_TAG *uio)
 			return -err;
 	}
 	ri.isize = cpu_to_je32(inode->i_size);
+	start = pos;
 
 	// Now loop over the iovecs until they are all done, or
 	// we get an error.
@@ -1456,14 +1454,15 @@ static int jffs2_fo_write(struct CYG_FILE_TAG *fp, struct CYG_UIO_TAG *uio)
 
 		err = jffs2_write_inode_range(c, f, &ri, buf,
 					      pos, len, &writtenlen);
-		if (err)
-			return -err;
-
-		if (writtenlen != len)
-			return ENOSPC;
-
-		pos += len;
-		resid -= len;
+		pos += writtenlen;
+		resid -= writtenlen;
+		if (err || writtenlen != len) {
+			// What was written before the error is in the file, so
+			// tell how much that is. The next write gets the error.
+			if (pos == start)
+				return err ? -err : ENOSPC;
+			break;
+		}
 	}
 
 	// We wrote some data successfully, update the modified and access

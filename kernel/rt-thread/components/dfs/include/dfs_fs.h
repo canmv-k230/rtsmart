@@ -19,6 +19,7 @@ extern "C" {
 
 /* Pre-declaration */
 struct dfs_filesystem;
+struct dfs_fnode;
 struct dfs_fd;
 
 /* File system operations */
@@ -41,6 +42,11 @@ struct dfs_filesystem_ops
     int (*unlink)   (struct dfs_filesystem *fs, const char *pathname);
     int (*stat)     (struct dfs_filesystem *fs, const char *filename, struct stat *buf);
     int (*rename)   (struct dfs_filesystem *fs, const char *oldpath, const char *newpath);
+
+    /* As rename() of an open file, which stays usable: @fnode, now at
+     * fnode->path. Without it, rename() does that. No open or close of the file
+     * runs meanwhile, but reads and writes may. */
+    int (*rename_open)(struct dfs_filesystem *fs, struct dfs_fnode *fnode, const char *newpath);
 };
 
 /* Mounted file system */
@@ -53,6 +59,9 @@ struct dfs_filesystem
 
     void *data;             /* Specific file system data */
     rt_bool_t mounting;     /* Table slot reserved, mount callback not finished */
+    rt_bool_t unmounting;   /* Not found any more, unmount waits for users to be 0 */
+    rt_uint32_t users;      /* Operations in progress, see dfs_filesystem_get() */
+    rt_uint32_t id;         /* Number of this mount, as a slot is used again. Not 0 */
 };
 
 /* file system partition table */
@@ -76,7 +85,18 @@ struct dfs_mount_tbl
 
 int dfs_register(const struct dfs_filesystem_ops *ops);
 struct dfs_filesystem *dfs_filesystem_lookup(const char *path);
+/* As dfs_filesystem_lookup(), and keeps the file system mounted until _put(). */
+struct dfs_filesystem *dfs_filesystem_get(const char *path);
+/* The same for a file system known from before. RT_FALSE if mount id is gone. */
+rt_bool_t dfs_filesystem_hold(struct dfs_filesystem *fs, rt_uint32_t id);
+/* RT_TRUE once mount id of fs is unmounted. Not yet during that: it can fail. */
+rt_bool_t dfs_filesystem_gone(struct dfs_filesystem *fs, rt_uint32_t id);
+void dfs_filesystem_put(struct dfs_filesystem *fs);
 const char *dfs_filesystem_get_mounted_path(struct rt_device *device);
+/* RT_TRUE if device is referenced by any filesystem_table entry (including mounting/unmounting). */
+rt_bool_t dfs_filesystem_device_busy(struct rt_device *device);
+/* RT_TRUE if another filesystem is mounted (or mounting) inside @path. */
+rt_bool_t dfs_filesystem_has_submount(const char *path);
 
 int dfs_filesystem_get_partition(struct dfs_partition *part,
                                  uint8_t         *buf,

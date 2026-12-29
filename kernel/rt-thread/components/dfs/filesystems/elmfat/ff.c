@@ -792,7 +792,13 @@ void unlock_fs (
 	}
 }
 
+#endif
 
+
+
+/*-----------------------------------------------------------------------*/
+/* Keep the volume object while files or directories are open on it      */
+/*-----------------------------------------------------------------------*/
 static
 void retain_object (
 	FATFS* fs		/* File system object */
@@ -822,11 +828,13 @@ void ff_prepare_unmount (
 {
 	rt_enter_critical();
 	fs->unmounting = 1;
+#if _FS_REENTRANT
 	while (fs->sync_refs != 0) {
 		rt_exit_critical();
 		rt_thread_mdelay(1);
 		rt_enter_critical();
 	}
+#endif
 	rt_exit_critical();
 }
 
@@ -866,8 +874,6 @@ int ff_forget_object (
 
 	return reclaim;
 }
-
-#endif
 
 
 
@@ -984,6 +990,439 @@ void clear_lock (	/* Clear lock entries of the volume */
 
 
 
+#if _FS_METACACHE && !_FS_READONLY
+static FRESULT sync_window (FATFS* fs);
+#endif
+#if _FS_METACACHE
+/*-----------------------------------------------------------------------*/
+/* Sector cache                                                          */
+/*-----------------------------------------------------------------------*/
+/* The FAT, the allocation bitmap and the directories are accessed through
+/  win[], a single sector. Each miss was a disk command for 512 bytes, so that
+/  finding a name in a directory of 400 files took 100 commands, and creating
+/  one four times that. This cache sits below win[] and reads ahead.
+/
+/  Changed sectors stay here until sync_fs(), or until a line with changes has
+/  to be evicted. They are then all written in the order of their last change, so that
+/  what a power failure leaves on the medium is what the single window could have
+/  left: an allocation gets there before the directory entry that refers to it.
+/  Changing a sector again moves it behind the sectors changed in between. Where
+/  that matters the changes so far are written first, see mc_reorder(). Clusters
+/  just freed are not used again before the change that freed them has been
+/  written, see mc_barrier().
+/
+/  File data only enters the cache when it is read in small pieces, see
+/  data_read(). It is never changed there: data_write() writes it at once.
+/
+/  dfs_cache.h has the lines, and selects those to keep. */
+
+#include <dfs_cache.h>
+
+#define MC_LSECT	8			/* Sectors per line */
+#define MC_RUN		64			/* Sectors per disk command at most, a multiple of MC_LSECT */
+#if _FS_METACACHE * 1024 < 4 * MC_RUN * _MAX_SS
+#define MC_LINES	(4 * MC_RUN / MC_LSECT)	/* So the cold quarter can hold a full read-ahead run */
+#else
+#define MC_LINES	(_FS_METACACHE * 1024 / (MC_LSECT * _MAX_SS))
+#endif
+
+#if _USE_LFN != 3
+#error _FS_METACACHE needs ff_memalloc(), _USE_LFN == 3.
+#endif
+
+typedef struct dfs_cache_line MCLINE;	/* The key is the first sector */
+
+typedef struct {
+	DWORD	seq[MC_LSECT];		/* Order of the last change, for dirty sectors */
+	BYTE	dirty;				/* Changed sectors, a bit for each */
+} MCCHANGE;
+
+struct _MCACHE {
+	struct dfs_cache*	lines;
+	MCCHANGE	change[MC_LINES];	/* What is not on the medium yet, for each line */
+	DWORD	seq;				/* Counter for MCCHANGE.seq */
+	DWORD	dseq;				/* seq of the last change outside of the FAT and the bitmap */
+	DWORD	fseq;				/* seq before clusters were freed, 0: none since the last flush */
+	UINT	ndirty;				/* Number of dirty sectors */
+	DWORD	ra_next;			/* Sector behind the last read, to detect a sequential scan */
+	UINT	ra_len;				/* Number of sectors of the last read */
+	BYTE	freed;				/* Clusters were freed, and that may not have been written */
+	BYTE*	run;				/* Buffer for transfers of more than a line */
+};
+
+
+static
+MCLINE* mc_find (	/* 0: Not in the cache */
+	MCACHE* mc,
+	DWORD sect
+)
+{
+	return dfs_cache_find(mc->lines, sect - sect % MC_LSECT);
+}
+
+
+static
+MCCHANGE* mc_change (
+	MCACHE* mc,
+	MCLINE* l
+)
+{
+	return &mc->change[l - mc->lines->line];
+}
+
+
+#if !_FS_READONLY
+static
+MCLINE* mc_oldest (	/* Line of the first sector changed after seq, 0: none */
+	MCACHE* mc,
+	DWORD seq,
+	UINT* idx		/* Sector in the line */
+)
+{
+	MCCHANGE *c, *res = 0;
+	DWORD min = 0;
+	UINT i, b;
+
+	for (i = 0, c = mc->change; i < MC_LINES; i++, c++) {
+		for (b = 0; c->dirty >> b; b++) {
+			if ((c->dirty >> b & 1) && c->seq[b] > seq && (!res || c->seq[b] < min)) {
+				res = c; min = c->seq[b]; *idx = b;
+			}
+		}
+	}
+	return res ? &mc->lines->line[res - mc->change] : 0;
+}
+
+
+static
+FRESULT mc_flush (	/* Write back all changes */
+	FATFS* fs
+)
+{
+	MCACHE *mc = fs->mc;
+	MCLINE *l, *nl;
+	DWORD top, seq;
+	UINT i, ni, n, nf;
+	BYTE *src;
+
+
+	while (mc && mc->ndirty) {
+		l = mc_oldest(mc, 0, &i);
+		if (!l) break;
+		top = l->key + i; seq = mc_change(mc, l)->seq[i];
+		src = l->data + i * SS(fs);
+		/* Take the following sectors along if they are next in the order, too */
+		for (n = 1; n < MC_RUN; n++) {
+			nl = mc_oldest(mc, seq, &ni);
+			if (!nl || nl->key + ni != top + n) break;
+			if (fs->n_fats > 1 && (top + n == fs->fatbase || top + n == fs->fatbase + fs->fsize)) break;
+			if (nl != l) {
+				if (src != mc->run) {
+					mem_cpy(mc->run, src, n * SS(fs));
+					src = mc->run;
+				}
+			}
+			if (src == mc->run) mem_cpy(mc->run + n * SS(fs), nl->data + ni * SS(fs), SS(fs));
+			l = nl;
+			seq = mc_change(mc, nl)->seq[ni];
+		}
+		if (disk_write(fs->drv, src, top, n) != RES_OK) return FR_DISK_ERR;	/* Keep them for another try */
+		if (top - fs->fatbase < fs->fsize) {		/* In the FAT area? */
+			for (nf = 1; nf < fs->n_fats; nf++) {	/* Reflect the change to all FAT copies */
+				disk_write(fs->drv, src, top + nf * fs->fsize, n);
+			}
+		}
+		for ( ; n; n--, top++) {
+			mc_change(mc, mc_find(mc, top))->dirty &= (BYTE)~(1 << top % MC_LSECT);
+			mc->ndirty--;
+		}
+	}
+	if (mc) mc->seq = mc->dseq = mc->fseq = 0;
+	return FR_OK;
+}
+#else
+#define mc_flush(fs)		FR_OK
+#endif
+
+
+static
+MCLINE* mc_victim (	/* A line to be filled, 0: none */
+	FATFS* fs,
+	MCLINE* keep,	/* Not this one */
+	int flush,		/* Write back changes if there is no other way */
+	QWORD keep_after	/* Do not evict lines queued after this time (0: no limit) */
+)
+{
+	MCACHE *mc = fs->mc;
+	MCLINE *l = dfs_cache_victim(mc->lines, keep, keep_after);
+
+	if (!l || (mc_change(mc, l)->dirty && (!flush || mc_flush(fs) != FR_OK))) return 0;
+	dfs_cache_evict(mc->lines, l);
+	return l;
+}
+
+
+static
+MCLINE* mc_load (	/* Line with the sector, 0: Disk error, or no line can be had if *res is FR_NOT_ENOUGH_CORE */
+	FATFS* fs,
+	DWORD sect,
+	FRESULT* res
+)
+{
+	MCACHE *mc = fs->mc;
+	MCLINE *l, *nl;
+	DWORD base = sect - sect % MC_LSECT;
+	DWORD end = fs->database + (fs->n_fatent - 2) * fs->csize;	/* End of the volume */
+	QWORD ra_start;
+	UINT n, i;
+
+
+	*res = FR_OK;
+	l = mc_find(mc, sect);
+	if (l) {
+		dfs_cache_use(mc->lines, l);
+		return l;
+	}
+
+	/* Read a line, and more of them when the table is being read sequentially */
+	if (base == mc->ra_next) {
+		n = (mc->ra_len * 2 > MC_RUN) ? MC_RUN : mc->ra_len * 2;
+	} else {
+		n = (base && mc_find(mc, base - 1)) ? MC_LSECT * 4 : MC_LSECT;
+	}
+	for (i = MC_LSECT; i < n && base < end && i < end - base && !mc_find(mc, base + i); i += MC_LSECT) ;	/* Up to the next line in the cache */
+	n = i;
+
+	l = mc_victim(fs, 0, 1, 0);
+	if (!l) {
+		*res = mc->lines->line[0].data ? FR_DISK_ERR : FR_NOT_ENOUGH_CORE;
+		return 0;
+	}
+	mc->ra_next = base + n; mc->ra_len = n;
+	i = (sect < end && end - base < n) ? (UINT)(end - base) : n;	/* Do not read beyond the end */
+	if (n > MC_LSECT) {
+		if (i < n) mem_set(mc->run + i * SS(fs), 0, (n - i) * SS(fs));	/* mem_set() cannot take 0 */
+		if (disk_read(fs->drv, mc->run, base, i) != RES_OK) {	/* Do without the read-ahead */
+			n = i = MC_LSECT;
+			mc->ra_next = base + n; mc->ra_len = n;
+		}
+	}
+	if (n == MC_LSECT) {
+		if (i < n) mem_set(l->data, 0, MC_LSECT * SS(fs));
+		if (disk_read(fs->drv, l->data, base, i) != RES_OK) {
+			*res = FR_NOT_ENOUGH_CORE;	/* The wanted sector may be good, but there is no line without the others */
+			return 0;
+		}
+		dfs_cache_fill(mc->lines, l, base);
+		dfs_cache_use(mc->lines, l);
+		return l;
+	}
+	mem_cpy(l->data, mc->run, MC_LSECT * SS(fs));
+	dfs_cache_fill(mc->lines, l, base);
+	dfs_cache_use(mc->lines, l);
+	ra_start = mc->lines->now;
+	for (i = MC_LSECT; i < n; i += MC_LSECT) {		/* The lines read ahead, as far as there is room without a flush */
+		nl = mc_victim(fs, l, 0, ra_start);
+		if (!nl) break;
+		mem_cpy(nl->data, mc->run + i * SS(fs), MC_LSECT * SS(fs));
+		dfs_cache_fill(mc->lines, nl, base + i);
+	}
+	return l;
+}
+
+
+#if !_FS_READONLY
+static
+void mc_update (	/* Follow a write that bypassed the cache */
+	FATFS* fs,
+	const BYTE* buff,	/* Data written, 0: zeros */
+	DWORD sect,
+	UINT cnt
+)
+{
+	MCACHE *mc = fs->mc;
+	MCLINE *l;
+	UINT i, b;
+	DWORD ofs;
+
+	if (!mc) return;
+	for (i = 0, l = mc->lines->line; i < MC_LINES; i++, l++) {
+		if (!l->used || (l->key >= sect && l->key - sect >= cnt) || (sect >= l->key && sect - l->key >= MC_LSECT)) continue;
+		for (b = 0; b < MC_LSECT; b++) {
+			ofs = l->key + b - sect;
+			if (ofs >= cnt) continue;
+			if (buff) {
+				mem_cpy(l->data + b * SS(fs), buff + ofs * SS(fs), SS(fs));
+			} else {
+				mem_set(l->data + b * SS(fs), 0, SS(fs));
+			}
+			if (mc->change[i].dirty & 1 << b) {	/* Superseded */
+				mc->change[i].dirty &= (BYTE)~(1 << b);
+				mc->ndirty--;
+			}
+		}
+	}
+}
+
+
+static
+int mc_istable (	/* Is it a sector of the FAT or the allocation bitmap? */
+	FATFS* fs,
+	DWORD sect
+)
+{
+	if (sect - fs->fatbase < fs->fsize) return 1;
+#if _FS_EXFAT
+	if (fs->fs_type == FS_EXFAT) return sect - fs->database <= (fs->n_fatent - 3) / 8 / SS(fs);
+#endif
+	return 0;
+}
+
+
+static
+int mc_reorder (	/* Would changing the sector now put it behind changes that have to follow it? */
+	FATFS* fs,
+	MCLINE* l,
+	UINT i			/* Sector in the line */
+)
+{
+	MCACHE *mc = fs->mc;
+	MCCHANGE *c = mc_change(mc, l);
+
+	if (!(c->dirty & 1 << i)) return 0;
+	/* An entry follows the allocation of its clusters, and directory sectors keep their order */
+	if (c->seq[i] < mc->dseq) return 1;
+	/* Clusters are freed after the change of the entry that referred to them */
+	return mc->fseq && c->seq[i] <= mc->fseq && !mc_istable(fs, l->key + i);
+}
+
+
+static
+FRESULT mc_barrier (	/* To be called before clusters are freed */
+	FATFS* fs
+)
+{
+	if (fs->mc) {
+		if (sync_window(fs) != FR_OK) return FR_DISK_ERR;
+		fs->mc->fseq = fs->mc->seq;
+		fs->mc->freed = 1;
+	}
+	return FR_OK;
+}
+
+
+static
+FRESULT mc_reuse (	/* To be called before clusters are allocated */
+	FATFS* fs
+)
+{
+	if (!fs->mc || !fs->mc->freed) return FR_OK;
+	/* A power failure must not leave a directory entry on the medium that
+	/  refers to clusters with the contents of another object. */
+	if (sync_window(fs) != FR_OK || mc_flush(fs) != FR_OK) return FR_DISK_ERR;
+	fs->mc->freed = 0;
+	return FR_OK;
+}
+#else
+#define mc_update(fs, buff, sect, cnt)
+#define mc_barrier(fs)		FR_OK
+#define mc_reuse(fs)		FR_OK
+#endif
+
+
+static
+void mc_free (		/* Drop the cache with all changes */
+	FATFS* fs
+)
+{
+	MCACHE *mc = fs->mc;
+
+	fs->mc = 0;
+	if (mc) {
+		dfs_cache_delete(mc->lines);
+		ff_memfree(mc);
+	}
+}
+
+
+static
+void mc_create (	/* Without memory for it, the volume works without a cache */
+	FATFS* fs
+)
+{
+	MCACHE *mc;
+
+	mc_free(fs);
+	mc = ff_memalloc(sizeof (MCACHE) + MC_RUN * SS(fs));
+	if (!mc) return;
+	mem_set(mc, 0, sizeof (MCACHE));
+	mc->run = (BYTE*)mc + sizeof (MCACHE);
+	mc->lines = dfs_cache_create(MC_LSECT * SS(fs), MC_LINES);
+	if (mc->lines) {
+		fs->mc = mc;
+	} else {
+		ff_memfree(mc);
+	}
+}
+
+#else
+#define mc_flush(fs)		FR_OK
+#define mc_update(fs, buff, sect, cnt)
+#define mc_barrier(fs)		FR_OK
+#define mc_reuse(fs)		FR_OK
+#define mc_free(fs)
+#define mc_create(fs)
+#endif
+
+
+static
+DRESULT data_read (	/* Read file data */
+	FATFS* fs,
+	BYTE* buff,
+	DWORD sect,
+	UINT cnt,
+	int next		/* The sectors behind them are likely to be read next */
+)
+{
+#if _FS_METACACHE
+	MCLINE *l;
+	FRESULT res;
+	UINT i, n;
+
+	/* A command for some sectors takes hardly longer than one for a single sector */
+	if (fs->mc && cnt < (next ? MC_RUN / 2 : MC_LSECT)) {
+		for ( ; cnt; buff += n * SS(fs), sect += n, cnt -= n) {
+			if (!next && !mc_find(fs->mc, sect)) break;
+			l = mc_load(fs, sect, &res);
+			if (!l) break;
+			i = sect % MC_LSECT;
+			n = (cnt < MC_LSECT - i) ? cnt : MC_LSECT - i;
+			mem_cpy(buff, l->data + i * SS(fs), n * SS(fs));
+		}
+		if (!cnt) return RES_OK;
+	}
+#endif
+	return disk_read(fs->drv, buff, sect, cnt);
+}
+
+
+#if !_FS_READONLY
+static
+DRESULT data_write (	/* Write file data */
+	FATFS* fs,
+	const BYTE* buff,
+	DWORD sect,
+	UINT cnt
+)
+{
+	DRESULT res = disk_write(fs->drv, buff, sect, cnt);
+
+	if (res == RES_OK) mc_update(fs, buff, sect, cnt);	/* The clusters may have been a directory before */
+	return res;
+}
+#endif
+
+
 /*-----------------------------------------------------------------------*/
 /* Move/Flush disk access window in the file system object               */
 /*-----------------------------------------------------------------------*/
@@ -1000,6 +1439,28 @@ FRESULT sync_window (	/* Returns FR_OK or FR_DISK_ERROR */
 
 	if (fs->wflag) {	/* Write back the sector if it is dirty */
 		wsect = fs->winsect;	/* Current sector number */
+#if _FS_METACACHE
+		if (fs->mc) {
+			MCLINE *l = mc_load(fs, wsect, &res);
+
+			if (l) {
+				UINT i = wsect % MC_LSECT;
+				MCCHANGE *c = mc_change(fs->mc, l);
+
+				if ((mc_reorder(fs, l, i) || fs->mc->seq == 0xFFFFFFFF) && mc_flush(fs) != FR_OK) return FR_DISK_ERR;
+				mem_cpy(l->data + i * SS(fs), fs->win, SS(fs));
+				if (!(c->dirty & 1 << i)) fs->mc->ndirty++;
+				c->dirty |= (BYTE)(1 << i);
+				c->seq[i] = ++fs->mc->seq;
+				if (!mc_istable(fs, wsect)) fs->mc->dseq = fs->mc->seq;
+				fs->wflag = 0;
+				return FR_OK;
+			}
+			if (res == FR_DISK_ERR) return res;
+			res = FR_OK;	/* No line for it. The changes before this one still have to go first */
+			if (mc_flush(fs) != FR_OK) return FR_DISK_ERR;
+		}
+#endif
 		if (disk_write(fs->drv, fs->win, wsect, 1) != RES_OK) {
 			res = FR_DISK_ERR;
 		} else {
@@ -1029,6 +1490,22 @@ FRESULT move_window (	/* Returns FR_OK or FR_DISK_ERROR */
 	if (sector != fs->winsect) {	/* Window offset changed? */
 #if !_FS_READONLY
 		res = sync_window(fs);		/* Write-back changes */
+#endif
+#if _FS_METACACHE
+		if (res == FR_OK && fs->mc) {
+			MCLINE *l = mc_load(fs, sector, &res);
+
+			if (l) {
+				mem_cpy(fs->win, l->data + sector % MC_LSECT * SS(fs), SS(fs));
+				fs->winsect = sector;
+				return FR_OK;
+			}
+			if (res == FR_DISK_ERR) {
+				fs->winsect = 0xFFFFFFFF;	/* Invalidate window if data is not reliable */
+				return res;
+			}
+			res = FR_OK;	/* No line for it */
+		}
 #endif
 		if (res == FR_OK) {			/* Fill sector window with new data */
 			if (disk_read(fs->drv, fs->win, sector, 1) != RES_OK) {
@@ -1070,9 +1547,15 @@ FRESULT sync_fs (	/* FR_OK:succeeded, !=0:error */
 			st_dword(fs->win + FSI_Nxt_Free, fs->last_clst);
 			/* Write it into the FSInfo sector */
 			fs->winsect = fs->volbase + 1;
-			disk_write(fs->drv, fs->win, fs->winsect, 1);
+			fs->wflag = 1;
+			sync_window(fs);
+			fs->wflag = 0;
 			fs->fsi_flag = 0;
 		}
+		res = mc_flush(fs);
+#if _FS_METACACHE
+		if (res == FR_OK && fs->mc) fs->mc->freed = 0;
+#endif
 		/* Make sure that no pending write process in the physical drive */
 		if (disk_ioctl(fs->drv, CTRL_SYNC, 0) != RES_OK) res = FR_DISK_ERR;
 	}
@@ -1144,25 +1627,28 @@ DWORD get_fat (	/* 0xFFFFFFFF:Disk error, 1:Internal error, 2..0x7FFFFFFF:Cluste
 			break;
 #if _FS_EXFAT
 		case FS_EXFAT :
-			if (obj->objsize) {
+			if (obj->objsize || (obj->stat & 3) == 0) {	/* stat 0: chain is on the FAT (root directory has no size) */
 				DWORD cofs = clst - obj->sclust;	/* Offset from start cluster */
 				DWORD clen = (DWORD)((obj->objsize - 1) / SS(fs)) / fs->csize;	/* Number of clusters - 1 */
 
-				if (obj->stat == 2) {	/* Is there no valid chain on the FAT? */
+				if ((obj->stat & 3) == 2) {	/* Is there no valid chain on the FAT? */
 					if (cofs <= clen) {
 						val = (cofs == clen) ? 0x7FFFFFFF : clst + 1;	/* Generate the value */
 						break;
 					}
 				}
-				if (obj->stat == 3 && cofs < obj->n_cont) {	/* Is it in the contiguous part? */
+				if ((obj->stat & 3) == 3 && cofs < obj->n_cont) {	/* Is it in the contiguous part? */
 					val = clst + 1; 	/* Generate the value */
 					break;
 				}
-				if (obj->stat != 2) {	/* Get value from FAT if FAT chain is valid */
+				if ((obj->stat & 3) != 2) {	/* Get value from FAT if FAT chain is valid */
 					if (move_window(fs, fs->fatbase + (clst / (SS(fs) / 4))) != FR_OK) break;
 					val = ld_dword(fs->win + clst * 4 % SS(fs)) & 0x7FFFFFFF;
 					break;
 				}
+			} else if (clst == obj->sclust) {	/* The first cluster was allocated, but writing to it failed */
+				val = 0x7FFFFFFF;
+				break;
 			}
 			/* go next */
 #endif
@@ -1267,6 +1753,10 @@ DWORD find_bitmap (	/* 0:No free cluster, 2..:Free cluster found, 0xFFFFFFFF:Dis
 		if (move_window(fs, fs->database + val / 8 / SS(fs)) != FR_OK) return 0xFFFFFFFF;	/* (assuming bitmap is located top of the cluster heap) */
 		i = val / 8 % SS(fs); bm = 1 << (val % 8);
 		do {
+			if (bm == 1 && fs->win[i] == 0xFF && val + 8 < fs->n_fatent - 2 && (clst <= val || clst > val + 8)) {	/* Skip 8 live clusters at once */
+				scl = val += 8; ctr = 0;
+				continue;
+			}
 			do {
 				bv = fs->win[i] & bm; bm <<= 1;		/* Get bit value */
 				if (++val >= fs->n_fatent - 2) {	/* Next cluster (with wrap-around) */
@@ -1362,6 +1852,7 @@ FRESULT remove_chain (	/* FR_OK(0):succeeded, !=0:error */
 	FRESULT res = FR_OK;
 	DWORD nxt;
 	FATFS *fs = obj->fs;
+	_FDID chain = *obj;		/* To follow the links as they were, *obj changes before the clusters are freed */
 #if _FS_EXFAT || _USE_TRIM
 	DWORD scl = clst, ecl = clst;
 #endif
@@ -1371,15 +1862,31 @@ FRESULT remove_chain (	/* FR_OK(0):succeeded, !=0:error */
 
 	if (clst < 2 || clst >= fs->n_fatent) return FR_INT_ERR;	/* Check if in valid range */
 
+	if (mc_barrier(fs) != FR_OK) return FR_DISK_ERR;
+
 	/* Mark the previous cluster 'EOC' on the FAT if it exists */
 	if (pclst && (!_FS_EXFAT || fs->fs_type != FS_EXFAT || obj->stat != 2)) {
 		res = put_fat(fs, pclst, 0xFFFFFFFF);
 		if (res != FR_OK) return res;
 	}
 
+#if _FS_EXFAT
+	/* From here on the object ends at pclst. If an error stops the loop below,
+	/  the clusters left are lost, but the object must not refer to them again. */
+	if (fs->fs_type == FS_EXFAT) {
+		if (pclst == 0) {	/* Does object have no chain? */
+			obj->stat = 0;		/* Change the object status 'initial' */
+		} else {
+			if (obj->stat == 3 && pclst >= obj->sclust && pclst <= obj->sclust + obj->n_cont) {	/* Did the chain got contiguous? */
+				obj->stat = 2;	/* Change the object status 'contiguous' */
+			}
+		}
+	}
+#endif
+
 	/* Remove the chain */
 	do {
-		nxt = get_fat(obj, clst);			/* Get cluster status */
+		nxt = get_fat(&chain, clst);		/* Get cluster status */
 		if (nxt == 0) break;				/* Empty cluster? */
 		if (nxt == 1) return FR_INT_ERR;	/* Internal error? */
 		if (nxt == 0xFFFFFFFF) return FR_DISK_ERR;	/* Disk error? */
@@ -1412,17 +1919,6 @@ FRESULT remove_chain (	/* FR_OK(0):succeeded, !=0:error */
 		clst = nxt;					/* Next cluster */
 	} while (clst < fs->n_fatent);	/* Repeat while not the last link */
 
-#if _FS_EXFAT
-	if (fs->fs_type == FS_EXFAT) {
-		if (pclst == 0) {	/* Does object have no chain? */
-			obj->stat = 0;		/* Change the object status 'initial' */
-		} else {
-			if (obj->stat == 3 && pclst >= obj->sclust && pclst <= obj->sclust + obj->n_cont) {	/* Did the chain got contiguous? */
-				obj->stat = 2;	/* Change the object status 'contiguous' */
-			}
-		}
-	}
-#endif
 	return FR_OK;
 }
 
@@ -1432,15 +1928,21 @@ FRESULT remove_chain (	/* FR_OK(0):succeeded, !=0:error */
 /*-----------------------------------------------------------------------*/
 /* FAT handling - Stretch a chain or Create a new chain                  */
 /*-----------------------------------------------------------------------*/
+static FRESULT dir_clear (FATFS* fs, DWORD clst);
+
 static
 DWORD create_chain (	/* 0:No free cluster, 1:Internal error, 0xFFFFFFFF:Disk error, >=2:New cluster# */
 	_FDID* obj,			/* Corresponding object */
-	DWORD clst			/* Cluster# to stretch, 0:Create a new chain */
+	DWORD clst,			/* Cluster# to stretch, 0:Create a new chain */
+	int clear			/* 1:Fill the new cluster with zeros before it is linked (directory table) */
 )
 {
 	DWORD cs, ncl, scl;
 	FRESULT res;
 	FATFS *fs = obj->fs;
+#if _FS_EXFAT
+	BYTE stat = obj->stat;
+#endif
 
 
 	if (clst == 0) {	/* Create a new chain */
@@ -1454,6 +1956,7 @@ DWORD create_chain (	/* 0:No free cluster, 1:Internal error, 0xFFFFFFFF:Disk err
 		if (cs < fs->n_fatent) return cs;	/* It is already followed by next cluster */
 		scl = clst;
 	}
+	if (mc_reuse(fs) != FR_OK) return 0xFFFFFFFF;
 
 #if _FS_EXFAT
 	if (fs->fs_type == FS_EXFAT) {	/* On the exFAT volume */
@@ -1487,8 +1990,11 @@ DWORD create_chain (	/* 0:No free cluster, 1:Internal error, 0xFFFFFFFF:Disk err
 		}
 	}
 
-	if (_FS_EXFAT && fs->fs_type == FS_EXFAT && obj->stat == 2) {	/* Is it a contiguous chain? */
-		res = FR_OK;						/* FAT does not need to be written */
+	/* If this fails after the cluster has been linked, its old contents are entries of the directory */
+	res = clear ? dir_clear(fs, ncl) : FR_OK;
+
+	if (res != FR_OK || (_FS_EXFAT && fs->fs_type == FS_EXFAT && obj->stat == 2)) {	/* Is it a contiguous chain? */
+		;									/* FAT does not need to be written */
 	} else {
 		res = put_fat(fs, ncl, 0xFFFFFFFF);	/* Mark the new cluster 'EOC' */
 		if (res == FR_OK && clst) {
@@ -1501,6 +2007,16 @@ DWORD create_chain (	/* 0:No free cluster, 1:Internal error, 0xFFFFFFFF:Disk err
 		if (fs->free_clst < fs->n_fatent - 2) fs->free_clst--;
 		fs->fsi_flag |= 1;
 	} else {
+		/* The cluster has not been linked. Give it back, the object is as before */
+#if _FS_EXFAT
+		if (fs->fs_type == FS_EXFAT) {
+			obj->stat = stat;				/* 'just fragmented' takes the link of clst from the FAT, and that has not been written */
+			change_bitmap(fs, ncl, 1, 0);
+		} else
+#endif
+		{
+			put_fat(fs, ncl, 0);
+		}
 		ncl = (res == FR_DISK_ERR) ? 0xFFFFFFFF : 1;	/* Failed. Create error status */
 	}
 
@@ -1592,6 +2108,66 @@ FRESULT dir_sdi (	/* FR_OK(0):succeeded, !=0:error */
 
 
 
+#if !_FS_READONLY
+/*-----------------------------------------------------------------------*/
+/* Directory handling - Fill a cluster with zeros                        */
+/*-----------------------------------------------------------------------*/
+
+#define DIR_CLEAR_SECTORS	256	/* 128 KiB per disk_write() at most */
+
+static
+FRESULT dir_clear (	/* Returns FR_OK or FR_DISK_ERR */
+	FATFS* fs,		/* File system object */
+	DWORD clst		/* Directory table to clear */
+)
+{
+	DWORD sect = clust2sect(fs, clst);
+	UINT n = 0;
+#if _USE_LFN == 3
+	UINT szb;
+	BYTE *ibuf;
+#endif
+
+	if (sync_window(fs) != FR_OK) return FR_DISK_ERR;	/* Flush disk access window */
+	fs->winsect = sect;				/* Leave the window on the top of the cluster */
+	mem_set(fs->win, 0, SS(fs));
+#if _USE_LFN == 3
+	/* exFAT clusters reach 32 MiB. One sector per command kept the volume
+	 * locked for seconds, and everyone else failed with FR_TIMEOUT. */
+	szb = (fs->csize > DIR_CLEAR_SECTORS) ? DIR_CLEAR_SECTORS : fs->csize;
+	for (ibuf = 0; szb > 1 && (ibuf = ff_memalloc(szb * SS(fs))) == 0; szb /= 2) ;
+	if (ibuf) {
+		mem_set(ibuf, 0, szb * SS(fs));
+		for ( ; n < fs->csize && disk_write(fs->drv, ibuf, sect + n, szb) == RES_OK; n += szb) ;
+		ff_memfree(ibuf);
+	} else
+#endif
+	{
+		for ( ; n < fs->csize && disk_write(fs->drv, fs->win, sect + n, 1) == RES_OK; n++) ;
+	}
+	if (n != fs->csize) {
+		fs->winsect = 0xFFFFFFFF;
+		if (n) mc_update(fs, 0, sect, n);
+		return FR_DISK_ERR;
+	}
+	mc_update(fs, 0, sect, fs->csize);
+#if _FS_METACACHE
+	if (fs->mc && fs->csize >= MC_LSECT && sect % MC_LSECT == 0 && !mc_find(fs->mc, sect)) {	/* The top of the table is needed next */
+		MCLINE *l = mc_victim(fs, 0, 1, 0);
+
+		if (l) {
+			mem_set(l->data, 0, MC_LSECT * SS(fs));
+			dfs_cache_fill(fs->mc->lines, l, sect);
+		}
+	}
+#endif
+	return FR_OK;
+}
+#endif
+
+
+
+
 /*-----------------------------------------------------------------------*/
 /* Directory handling - Move directory table index next                  */
 /*-----------------------------------------------------------------------*/
@@ -1604,9 +2180,6 @@ FRESULT dir_next (	/* FR_OK(0):succeeded, FR_NO_FILE:End of table, FR_DENIED:Cou
 {
 	DWORD ofs, clst;
 	FATFS *fs = dp->obj.fs;
-#if !_FS_READONLY
-	UINT n;
-#endif
 
 	ofs = dp->dptr + SZDIRE;	/* Next entry */
 	if (!dp->sect || ofs >= (DWORD)((_FS_EXFAT && fs->fs_type == FS_EXFAT) ? MAX_DIR_EX : MAX_DIR)) return FR_NO_FILE;	/* Report EOT when offset has reached max value */
@@ -1629,19 +2202,11 @@ FRESULT dir_next (	/* FR_OK(0):succeeded, FR_NO_FILE:End of table, FR_DENIED:Cou
 					if (!stretch) {								/* If no stretch, report EOT */
 						dp->sect = 0; return FR_NO_FILE;
 					}
-					clst = create_chain(&dp->obj, dp->clust);	/* Allocate a cluster */
+					clst = create_chain(&dp->obj, dp->clust, 1);	/* Allocate a clean cluster */
 					if (clst == 0) return FR_DENIED;			/* No free cluster */
 					if (clst == 1) return FR_INT_ERR;			/* Internal error */
 					if (clst == 0xFFFFFFFF) return FR_DISK_ERR;	/* Disk error */
-					/* Clean-up the stretched table */
 					if (_FS_EXFAT) dp->obj.stat |= 4;			/* The directory needs to be updated */
-					if (sync_window(fs) != FR_OK) return FR_DISK_ERR;	/* Flush disk access window */
-					mem_set(fs->win, 0, SS(fs));				/* Clear window buffer */
-					for (n = 0, fs->winsect = clust2sect(fs, clst); n < fs->csize; n++, fs->winsect++) {	/* Fill the new cluster with 0 */
-						fs->wflag = 1;
-						if (sync_window(fs) != FR_OK) return FR_DISK_ERR;
-					}
-					fs->winsect -= n;							/* Restore window offset */
 #else
 					if (!stretch) dp->sect = 0;					/* If no stretch, report EOT (this is to suppress warning) */
 					dp->sect = 0; return FR_NO_FILE;			/* Report EOT */
@@ -1684,7 +2249,12 @@ FRESULT dir_alloc (	/* FR_OK(0):succeeded, !=0:error */
 			res = move_window(fs, dp->sect);
 			if (res != FR_OK) break;
 #if _FS_EXFAT
-			if ((fs->fs_type == FS_EXFAT) ? (int)((dp->dir[XDIR_Type] & 0x80) == 0) : (int)(dp->dir[DIR_Name] == DDEM || dp->dir[DIR_Name] == 0)) {
+			if (fs->fs_type == FS_EXFAT && nent > 1 && !n && dp->dptr % SS(fs) == SS(fs) - SZDIRE) {
+				/* Not from the last entry of a sector on: all that changes later is in the first two entries, and a power failure cannot part these within a sector */
+				if (dp->dir[XDIR_Type] == 0) {	/* It must not look like the end of the table */
+					dp->dir[XDIR_Type] = 0x05; fs->wflag = 1;
+				}
+			} else if ((fs->fs_type == FS_EXFAT) ? (int)((dp->dir[XDIR_Type] & 0x80) == 0) : (int)(dp->dir[DIR_Name] == DDEM || dp->dir[DIR_Name] == 0)) {
 #else
 			if (dp->dir[DIR_Name] == DDEM || dp->dir[DIR_Name] == 0) {
 #endif
@@ -1699,6 +2269,48 @@ FRESULT dir_alloc (	/* FR_OK(0):succeeded, !=0:error */
 	if (res == FR_NO_FILE) res = FR_DENIED;	/* No directory entry to allocate */
 	return res;
 }
+
+
+
+
+#if _USE_LFN != 0
+/*-----------------------------------------------------------------------*/
+/* Directory handling - Prepare to change a block of directory entries   */
+/*-----------------------------------------------------------------------*/
+
+static
+FRESULT dir_prepare (	/* FR_OK(0):succeeded, !=0:error, nothing has been changed */
+	DIR* dp,		/* Directory with the block */
+	DWORD top,		/* Offset of the first entry */
+	DWORD last		/* Offset of the last entry */
+)
+{
+	FRESULT res = FR_OK;
+#if _FS_METACACHE
+	FATFS *fs = dp->obj.fs;
+	MCLINE *l;
+	DIR dj;
+
+	/* Changing a block in two sectors must not stop between them, that would
+	/  leave an invalid block, and a search ends there. So have both of them in
+	/  the cache, and write back now what would have to go before the first one. */
+	if (fs->mc && top / SS(fs) != last / SS(fs)) {
+		mem_cpy(&dj, dp, sizeof dj);	/* The position of *dp is still needed */
+		res = dir_sdi(&dj, last);
+		if (res == FR_OK) res = move_window(fs, dj.sect);
+		if (res == FR_OK) res = dir_sdi(&dj, top);
+		if (res == FR_OK) res = move_window(fs, dj.sect);
+		if (res == FR_OK) res = sync_window(fs);
+		if (res == FR_OK) {
+			l = mc_find(fs->mc, dj.sect);
+			if (l && mc_reorder(fs, l, dj.sect % MC_LSECT)) res = mc_flush(fs);
+		}
+	}
+#endif
+	return res;
+}
+
+#endif	/* _USE_LFN != 0 */
 
 #endif	/* !_FS_READONLY */
 
@@ -1771,7 +2383,7 @@ int cmp_lfn (				/* 1:matched, 0:not matched */
 	for (wc = 1, s = 0; s < 13; s++) {		/* Process all characters in the entry */
 		uc = ld_word(dir + LfnOfs[s]);		/* Pick an LFN character */
 		if (wc) {
-			if (i >= _MAX_LFN || ff_wtoupper(uc) != ff_wtoupper(lfnbuf[i++])) {	/* Compare it */
+			if (i >= _MAX_LFN + 1 || ff_wtoupper(uc) != ff_wtoupper(lfnbuf[i++])) {	/* Compare it */
 				return 0;					/* Not matched */
 			}
 			wc = uc;
@@ -1807,15 +2419,15 @@ int pick_lfn (			/* 1:succeeded, 0:buffer overflow or invalid LFN entry */
 	for (wc = 1, s = 0; s < 13; s++) {		/* Process all characters in the entry */
 		uc = ld_word(dir + LfnOfs[s]);		/* Pick an LFN character */
 		if (wc) {
-			if (i >= _MAX_LFN) return 0;	/* Buffer overflow? */
+			if (i >= _MAX_LFN + 1) return 0;	/* Buffer overflow? */
 			lfnbuf[i++] = wc = uc;			/* Store it */
 		} else {
 			if (uc != 0xFFFF) return 0;		/* Check filler */
 		}
 	}
 
-	if (dir[LDIR_Ord] & LLEF) {				/* Put terminator if it is the last LFN part */
-		if (i >= _MAX_LFN) return 0;		/* Buffer overflow? */
+	if ((dir[LDIR_Ord] & LLEF) && wc) {		/* Put terminator if it is the last LFN part and has none */
+		if (i >= _MAX_LFN + 1) return 0;	/* Buffer overflow? */
 		lfnbuf[i] = 0;
 	}
 
@@ -2149,7 +2761,8 @@ FRESULT store_xdir (
 	nent = dirb[XDIR_NumSec] + 1;
 
 	/* Store the set of directory to the volume */
-	res = dir_sdi(dp, dp->blk_ofs);
+	res = dir_prepare(dp, dp->blk_ofs, dp->blk_ofs + SZDIRE * (nent - 1));
+	if (res == FR_OK) res = dir_sdi(dp, dp->blk_ofs);
 	while (res == FR_OK) {
 		res = move_window(dp->obj.fs, dp->sect);
 		if (res != FR_OK) break;
@@ -2238,7 +2851,9 @@ FRESULT dir_read (
 					if (res == FR_OK) {
 						dp->obj.attr = fs->dirbuf[XDIR_Attr] & AM_MASK;	/* Get attribute */
 					}
-					break;
+					if (res != FR_INT_ERR && res != FR_NO_FILE) break;
+					res = dir_sdi(dp, dp->blk_ofs);	/* Incomplete, as after a power failure. Pass over it, or the objects behind it would be lost, too */
+					if (res != FR_OK) break;
 				}
 			}
 		} else
@@ -2389,9 +3004,9 @@ FRESULT dir_register (	/* FR_OK:succeeded, FR_DENIED:no free entry or too many S
 		if (res != FR_OK) return res;
 		dp->blk_ofs = dp->dptr - SZDIRE * (nent - 1);			/* Set block position */
 
-		if (dp->obj.sclust != 0 && (dp->obj.stat & 4)) {	/* Has the sub-directory been stretched? */
+		if (dp->obj.sclust != 0 && ((dp->obj.stat & 4) || dp->dptr >= dp->obj.objsize)) {	/* Has the sub-directory been stretched, now or before an error? */
 			dp->obj.stat &= 3;
-			dp->obj.objsize += (DWORD)fs->csize * SS(fs);	/* Increase object size by cluster size */
+			dp->obj.objsize = (dp->dptr | ((DWORD)fs->csize * SS(fs) - 1)) + (FSIZE_t)1;	/* It ends with the cluster of the last entry */
 			res = fill_fat_chain(&dp->obj);	/* Complement FAT chain if needed */
 			if (res != FR_OK) return res;
 			res = load_obj_dir(&dj, &dp->obj);
@@ -2478,7 +3093,11 @@ FRESULT dir_remove (	/* FR_OK:Succeeded, FR_DISK_ERR:A disk error */
 #if _USE_LFN != 0	/* LFN configuration */
 	DWORD last = dp->dptr;
 
-	res = (dp->blk_ofs == 0xFFFFFFFF) ? FR_OK : dir_sdi(dp, dp->blk_ofs);	/* Goto top of the entry block if LFN is exist */
+	res = FR_OK;
+	if (dp->blk_ofs != 0xFFFFFFFF) {	/* Goto top of the entry block if LFN is exist */
+		res = dir_prepare(dp, dp->blk_ofs, last);
+		if (res == FR_OK) res = dir_sdi(dp, dp->blk_ofs);
+	}
 	if (res == FR_OK) {
 		do {
 			res = move_window(fs, dp->sect);
@@ -2505,6 +3124,30 @@ FRESULT dir_remove (	/* FR_OK:Succeeded, FR_DISK_ERR:A disk error */
 #endif
 
 	return res;
+}
+
+
+/*-----------------------------------------------------------------------*/
+/* FAT: Remove an object again that an error came after                  */
+/*-----------------------------------------------------------------------*/
+
+static
+void dir_unregister (
+	DIR* dp				/* Directory object of dir_register() */
+)
+{
+#if _USE_LFN != 0
+	DWORD top = dp->blk_ofs;
+
+	/* The SFN entry first: another error may come, and it is the one that has the clusters. LFN entries without it are nothing */
+	dp->blk_ofs = 0xFFFFFFFF;
+	if (dir_remove(dp) == FR_OK && top != 0xFFFFFFFF) {
+		dp->blk_ofs = top;
+		dir_remove(dp);
+	}
+#else
+	dir_remove(dp);
+#endif
 }
 
 #endif /* !_FS_READONLY && _FS_MINIMIZE == 0 */
@@ -2905,6 +3548,9 @@ FRESULT follow_path (	/* FR_OK(0): successful, !=0: error code */
 	{										/* With heading separator */
 		while (*path == '/' || *path == '\\') path++;	/* Strip heading separator */
 		obj->sclust = 0;					/* Start from the root directory */
+#if _FS_EXFAT
+		obj->objsize = 0; obj->stat = 0; obj->n_cont = 0;
+#endif
 	}
 #if _FS_EXFAT && _FS_RPATH != 0
 	if (fs->fs_type == FS_EXFAT && obj->sclust) {	/* Retrieve the sub-directory status if needed */
@@ -3113,6 +3759,7 @@ FRESULT find_volume (	/* FR_OK(0): successful, !=0: any error occurred */
 	/* Following code attempts to mount the volume. (analyze BPB and initialize the fs object) */
 
 	fs->fs_type = 0;					/* Clear the file system object */
+	mc_free(fs);
 	fs->drv = LD2PD(vol);				/* Bind the logical drive and a physical drive */
 	stat = disk_initialize(fs->drv);	/* Initialize the physical drive */
 	if (stat & STA_NOINIT) { 			/* Check if the initialization succeeded */
@@ -3176,7 +3823,7 @@ FRESULT find_volume (	/* FR_OK(0): successful, !=0: any error occurred */
 		fs->volbase = bsect;
 		fs->database = bsect + ld_dword(fs->win + BPB_DataOfsEx);
 		fs->fatbase = bsect + ld_dword(fs->win + BPB_FatOfsEx);
-		if (maxlba < (QWORD)fs->database + nclst * fs->csize) return FR_NO_FILESYSTEM;	/* (Volume size must not be smaller than the size requiered) */
+		if (maxlba < (QWORD)fs->database + (QWORD)nclst * fs->csize) return FR_NO_FILESYSTEM;	/* (Volume size must not be smaller than the size requiered) */
 		fs->dirbase = ld_dword(fs->win + BPB_RootClusEx);
 
 		/* Check if bitmap location is in assumption (at the first cluster) */
@@ -3269,6 +3916,7 @@ FRESULT find_volume (	/* FR_OK(0): successful, !=0: any error occurred */
 
 	fs->fs_type = fmt;	/* FAT sub-type */
 	fs->id = ++Fsid;	/* File system mount ID */
+	mc_create(fs);
 #if _USE_LFN == 1
 	fs->lfnbuf = LfnBuf;	/* Static LFN working buffer */
 #if _FS_EXFAT
@@ -3307,6 +3955,13 @@ FRESULT validate (	/* Returns FR_OK or FR_INVALID_OBJECT */
 		*fs = obj->fs;			/* Owner file sytem object */
 		ENTER_FF(obj->fs);		/* Lock file system */
 		res = FR_OK;
+#if _FS_REENTRANT
+		if (!obj->fs->fs_type || obj->fs->id != obj->id) {	/* Was the volume formatted while waiting for it? */
+			unlock_fs(obj->fs, FR_OK);
+			*fs = 0;
+			res = FR_INVALID_OBJECT;
+		}
+#endif
 	}
 	return res;
 }
@@ -3334,7 +3989,7 @@ FRESULT f_mount (
 {
 	FATFS *cfs;
 	int vol;
-	FRESULT res;
+	FRESULT res = FR_OK;
 	const TCHAR *rp = path;
 
 
@@ -3346,12 +4001,16 @@ FRESULT f_mount (
 	rt_exit_critical();
 
 	if (cfs) {
-#if _FS_REENTRANT
 		ff_prepare_unmount(cfs);
-#endif
 #if _FS_LOCK != 0
 		clear_lock(cfs);
 #endif
+#if !_FS_READONLY
+		if (cfs->fs_type) {
+			res = sync_fs(cfs);
+		}
+#endif
+		mc_free(cfs);
 #if _FS_REENTRANT						/* Discard sync object of the current volume */
 		if (!ff_del_syncobj(cfs->sobj)) {
 			rt_enter_critical();
@@ -3368,11 +4027,15 @@ FRESULT f_mount (
 
 	if (fs) {
 		fs->fs_type = 0;				/* Clear new fs object */
-#if _FS_REENTRANT						/* Create sync object for the new volume */
-		fs->sync_refs = 0;
+		fs->wflag = 0;
+#if _FS_METACACHE
+		fs->mc = 0;
+#endif
 		fs->object_refs = 0;
 		fs->unmounting = 0;
 		fs->reclaim_state = 0;
+#if _FS_REENTRANT						/* Create sync object for the new volume */
+		fs->sync_refs = 0;
 		if (!ff_cre_syncobj((BYTE)vol, &fs->sobj)) return FR_INT_ERR;
 #endif
 	}
@@ -3380,7 +4043,8 @@ FRESULT f_mount (
 	FatFs[vol] = fs;					/* Register new fs object */
 	rt_exit_critical();
 
-	if (!fs || opt != 1) return FR_OK;	/* Do not mount now, it will be mounted later */
+	if (!fs) return res;			/* FR_DISK_ERR: Unmounted, but the last changes could not be written */
+	if (opt != 1) return FR_OK;		/* Do not mount now, it will be mounted later */
 
 	res = find_volume(&path, &fs, 0);	/* Force mounted the volume */
 	LEAVE_FF(fs, res);
@@ -3552,6 +4216,7 @@ FRESULT f_open (
 			fp->err = 0;			/* Clear error flag */
 			fp->sect = 0;			/* Invalidate current data sector */
 			fp->fptr = 0;			/* Set file pointer top of the file */
+			fp->rnext = 0;
 #if !_FS_READONLY
 #if !_FS_TINY
 			mem_set(fp->buf, 0, _MAX_SS);	/* Clear sector buffer */
@@ -3584,9 +4249,7 @@ FRESULT f_open (
 	}
 
 	if (res != FR_OK) fp->obj.fs = 0;	/* Invalidate file object on error */
-#if _FS_REENTRANT
 	else retain_object(fs);
-#endif
 
 	LEAVE_FF(fs, res);
 }
@@ -3611,6 +4274,7 @@ FRESULT f_read (
 	FSIZE_t remain;
 	UINT rcnt, cc, csect;
 	BYTE *rbuff = (BYTE*)buff;
+	int next;
 
 
 	*br = 0;	/* Clear read byte counter */
@@ -3619,6 +4283,8 @@ FRESULT f_read (
 	if (!(fp->flag & FA_READ)) LEAVE_FF(fs, FR_DENIED); /* Check access mode */
 	remain = fp->obj.objsize - fp->fptr;
 	if (btr > remain) btr = (UINT)remain;		/* Truncate btr by remaining bytes */
+	next = (fp->fptr == fp->rnext);				/* Goes on where the last one ended? */
+	fp->rnext = fp->fptr + btr;
 
 	for ( ;  btr;								/* Repeat until all data read */
 		rbuff += rcnt, fp->fptr += rcnt, *br += rcnt, btr -= rcnt) {
@@ -3646,10 +4312,19 @@ FRESULT f_read (
 			sect += csect;
 			cc = btr / SS(fs);					/* When remaining bytes >= sector size, */
 			if (cc) {							/* Read maximum contiguous sectors directly */
-				if (csect + cc > fs->csize) {	/* Clip at cluster boundary */
-					cc = fs->csize - csect;
+				if (csect + cc > fs->csize) {	/* Clip at the end of the contiguous clusters */
+					rcnt = cc;
+					for (cc = fs->csize - csect; cc < rcnt; cc += fs->csize) {
+#if _USE_FASTSEEK
+						if (fp->cltbl) break;
+#endif
+						clst = get_fat(&fp->obj, fp->clust);
+						if (clst != fp->clust + 1 || clst >= fs->n_fatent) break;	/* The next turn of the loop deals with it */
+						fp->clust = clst;
+					}
+					if (cc > rcnt) cc = rcnt;
 				}
-				if (disk_read(fs->drv, rbuff, sect, cc) != RES_OK) ABORT(fs, FR_DISK_ERR);
+				if (data_read(fs, rbuff, sect, cc, next) != RES_OK) ABORT(fs, FR_DISK_ERR);
 #if !_FS_READONLY && _FS_MINIMIZE <= 2			/* Replace one of the read sectors with cached data if it contains a dirty sector */
 #if _FS_TINY
 				if (fs->wflag && fs->winsect - sect < cc) {
@@ -3668,11 +4343,11 @@ FRESULT f_read (
 			if (fp->sect != sect) {			/* Load data sector if not in cache */
 #if !_FS_READONLY
 				if (fp->flag & FA_DIRTY) {		/* Write-back dirty sector cache */
-					if (disk_write(fs->drv, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
+					if (data_write(fs, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
 					fp->flag &= (BYTE)~FA_DIRTY;
 				}
 #endif
-				if (disk_read(fs->drv, fp->buf, sect, 1) != RES_OK)	ABORT(fs, FR_DISK_ERR);	/* Fill sector cache */
+				if (data_read(fs, fp->buf, sect, 1, next) != RES_OK)	ABORT(fs, FR_DISK_ERR);	/* Fill sector cache */
 			}
 #endif
 			fp->sect = sect;
@@ -3708,6 +4383,7 @@ FRESULT f_write (
 	FRESULT res;
 	FATFS *fs;
 	DWORD clst, sect;
+	FSIZE_t fsz;
 	UINT wcnt, cc, csect;
 	const BYTE *wbuff = (const BYTE*)buff;
 
@@ -3730,7 +4406,7 @@ FRESULT f_write (
 				if (fp->fptr == 0) {		/* On the top of the file? */
 					clst = fp->obj.sclust;	/* Follow from the origin */
 					if (clst == 0) {		/* If no cluster is allocated, */
-						clst = create_chain(&fp->obj, 0);	/* create a new cluster chain */
+						clst = create_chain(&fp->obj, 0, 0);	/* create a new cluster chain */
 					}
 				} else {					/* On the middle or end of the file */
 #if _USE_FASTSEEK
@@ -3739,7 +4415,7 @@ FRESULT f_write (
 					} else
 #endif
 					{
-						clst = create_chain(&fp->obj, fp->clust);	/* Follow or stretch cluster chain on the FAT */
+						clst = create_chain(&fp->obj, fp->clust, 0);	/* Follow or stretch cluster chain on the FAT */
 					}
 				}
 				if (clst == 0) break;		/* Could not allocate a new cluster (disk full) */
@@ -3752,7 +4428,7 @@ FRESULT f_write (
 			if (fs->winsect == fp->sect && sync_window(fs) != FR_OK) ABORT(fs, FR_DISK_ERR);	/* Write-back sector cache */
 #else
 			if (fp->flag & FA_DIRTY) {		/* Write-back sector cache */
-				if (disk_write(fs->drv, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
+				if (data_write(fs, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
 				fp->flag &= (BYTE)~FA_DIRTY;
 			}
 #endif
@@ -3761,10 +4437,56 @@ FRESULT f_write (
 			sect += csect;
 			cc = btw / SS(fs);				/* When remaining bytes >= sector size, */
 			if (cc) {						/* Write maximum contiguous sectors directly */
-				if (csect + cc > fs->csize) {	/* Clip at cluster boundary */
-					cc = fs->csize - csect;
+				if (csect + cc > fs->csize) {	/* Clip at the end of the contiguous clusters */
+					DWORD first_new = 0, prev_clst = fp->clust;
+					FSIZE_t alloc_sz;
+					fsz = fp->obj.objsize;
+					alloc_sz = fsz;
+					wcnt = cc;
+					for (cc = fs->csize - csect; cc < wcnt; cc += fs->csize) {
+						FSIZE_t next_pos;
+#if _USE_FASTSEEK
+						if (fp->cltbl) break;
+#endif
+						next_pos = fp->fptr + (FSIZE_t)cc * SS(fs);
+						if (next_pos > fp->obj.objsize) {	/* exFAT: The size tells where the chain ends */
+							fp->obj.objsize = next_pos;
+						}
+						clst = create_chain(&fp->obj, fp->clust, 0);
+						if (clst == 1 || clst == 0xFFFFFFFF) {
+							if (first_new) {
+								fp->obj.objsize = alloc_sz;
+								fp->flag |= FA_MODIFIED;
+								remove_chain(&fp->obj, first_new, prev_clst);
+							}
+							fp->obj.objsize = fsz;	/* Also if not all of them could be freed. Others may use them soon */
+							ABORT(fs, (clst == 1) ? FR_INT_ERR : FR_DISK_ERR);
+						}
+						if (clst == 0) break;
+						if (next_pos >= fsz) {
+							if (first_new == 0) {
+								first_new = clst;
+								prev_clst = fp->clust;
+							}
+							alloc_sz = next_pos + (FSIZE_t)fs->csize * SS(fs);
+						}
+						if (clst != fp->clust + 1) break;	/* The next turn of the loop deals with it */
+						fp->clust = clst;
+					}
+					if (cc > wcnt) cc = wcnt;
+					fp->obj.objsize = fsz;
+					if (data_write(fs, wbuff, sect, cc) != RES_OK) {
+						if (first_new) {
+							fp->obj.objsize = alloc_sz;
+							fp->flag |= FA_MODIFIED;
+							remove_chain(&fp->obj, first_new, prev_clst);
+							fp->obj.objsize = fsz;
+						}
+						ABORT(fs, FR_DISK_ERR);
+					}
+				} else {
+					if (data_write(fs, wbuff, sect, cc) != RES_OK) ABORT(fs, FR_DISK_ERR);
 				}
-				if (disk_write(fs->drv, wbuff, sect, cc) != RES_OK) ABORT(fs, FR_DISK_ERR);
 #if _FS_MINIMIZE <= 2
 #if _FS_TINY
 				if (fs->winsect - sect < cc) {	/* Refill sector cache if it gets invalidated by the direct write */
@@ -3789,7 +4511,7 @@ FRESULT f_write (
 #else
 			if (fp->sect != sect && 		/* Fill sector cache with file data */
 				fp->fptr < fp->obj.objsize &&
-				disk_read(fs->drv, fp->buf, sect, 1) != RES_OK) {
+				data_read(fs, fp->buf, sect, 1, 0) != RES_OK) {
 					ABORT(fs, FR_DISK_ERR);
 			}
 #endif
@@ -3836,7 +4558,7 @@ FRESULT f_sync (
 		if (fp->flag & FA_MODIFIED) {	/* Is there any change to the file? */
 #if !_FS_TINY
 			if (fp->flag & FA_DIRTY) {	/* Write-back cached data if needed */
-				if (disk_write(fs->drv, fp->buf, fp->sect, 1) != RES_OK) LEAVE_FF(fs, FR_DISK_ERR);
+				if (data_write(fs, fp->buf, fp->sect, 1) != RES_OK) LEAVE_FF(fs, FR_DISK_ERR);
 				fp->flag &= (BYTE)~FA_DIRTY;
 			}
 #endif
@@ -3862,7 +4584,7 @@ FRESULT f_sync (
 						res = store_xdir(&dj);	/* Restore it to the directory */
 						if (res == FR_OK) {
 							res = sync_fs(fs);
-							fp->flag &= (BYTE)~FA_MODIFIED;
+							if (res == FR_OK) fp->flag &= (BYTE)~FA_MODIFIED;	/* Otherwise the next sync tries again */
 						}
 					}
 					FREE_NAMBUF();
@@ -3880,7 +4602,7 @@ FRESULT f_sync (
 					st_word(dir + DIR_LstAccDate, 0);
 					fs->wflag = 1;
 					res = sync_fs(fs);					/* Restore it to the directory */
-					fp->flag &= (BYTE)~FA_MODIFIED;
+					if (res == FR_OK) fp->flag &= (BYTE)~FA_MODIFIED;	/* Otherwise the next sync tries again */
 				}
 			}
 		}
@@ -3918,9 +4640,7 @@ FRESULT f_close (
 #endif
 			{
 				fp->obj.fs = 0;			/* Invalidate file object */
-#if _FS_REENTRANT
 				release_object(fs);
-#endif
 			}
 #if _FS_REENTRANT
 			unlock_fs(fs, FR_OK);		/* Unlock volume */
@@ -4143,11 +4863,11 @@ FRESULT f_lseek (
 #if !_FS_TINY
 #if !_FS_READONLY
 					if (fp->flag & FA_DIRTY) {		/* Write-back dirty sector cache */
-						if (disk_write(fs->drv, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
+						if (data_write(fs, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
 						fp->flag &= (BYTE)~FA_DIRTY;
 					}
 #endif
-					if (disk_read(fs->drv, fp->buf, dsc, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);	/* Load current sector */
+					if (data_read(fs, fp->buf, dsc, 1, 0) != RES_OK) ABORT(fs, FR_DISK_ERR);	/* Load current sector */
 #endif
 					fp->sect = dsc;
 				}
@@ -4177,7 +4897,7 @@ FRESULT f_lseek (
 				clst = fp->obj.sclust;					/* start from the first cluster */
 #if !_FS_READONLY
 				if (clst == 0) {						/* If no cluster chain, create a new chain */
-					clst = create_chain(&fp->obj, 0);
+					clst = create_chain(&fp->obj, 0, 0);
 					if (clst == 1) ABORT(fs, FR_INT_ERR);
 					if (clst == 0xFFFFFFFF) ABORT(fs, FR_DISK_ERR);
 					fp->obj.sclust = clst;
@@ -4186,6 +4906,17 @@ FRESULT f_lseek (
 				fp->clust = clst;
 			}
 			if (clst != 0) {
+#if _FS_EXFAT
+				if (fs->fs_type == FS_EXFAT && fp->obj.stat == 2 && ofs > bcs && fp->fptr + bcs < fp->obj.objsize) {
+					/* The clusters of the file are contiguous, there is no need to follow them */
+					clst = (DWORD)((fp->obj.objsize - fp->fptr - 1) / bcs);		/* Up to the last one */
+					if ((ofs - 1) / bcs < clst) clst = (DWORD)((ofs - 1) / bcs);
+					ofs -= (FSIZE_t)clst * bcs; fp->fptr += (FSIZE_t)clst * bcs;
+					clst += fp->clust;
+					if (clst >= fs->n_fatent) ABORT(fs, FR_INT_ERR);
+					fp->clust = clst;
+				}
+#endif
 				while (ofs > bcs) {						/* Cluster following loop */
 					ofs -= bcs; fp->fptr += bcs;
 #if !_FS_READONLY
@@ -4194,7 +4925,7 @@ FRESULT f_lseek (
 							fp->obj.objsize = fp->fptr;
 							fp->flag |= FA_MODIFIED;
 						}
-						clst = create_chain(&fp->obj, clst);	/* Follow chain with forceed stretch */
+						clst = create_chain(&fp->obj, clst, 0);	/* Follow chain with forceed stretch */
 						if (clst == 0) {				/* Clip file size in case of disk full */
 							ofs = 0; break;
 						}
@@ -4223,11 +4954,11 @@ FRESULT f_lseek (
 #if !_FS_TINY
 #if !_FS_READONLY
 			if (fp->flag & FA_DIRTY) {			/* Write-back dirty sector cache */
-				if (disk_write(fs->drv, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
+				if (data_write(fs, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
 				fp->flag &= (BYTE)~FA_DIRTY;
 			}
 #endif
-			if (disk_read(fs->drv, fp->buf, nsect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);	/* Fill sector cache */
+			if (data_read(fs, fp->buf, nsect, 1, 0) != RES_OK) ABORT(fs, FR_DISK_ERR);	/* Fill sector cache */
 #endif
 			fp->sect = nsect;
 		}
@@ -4302,9 +5033,7 @@ FRESULT f_opendir (
 		if (res == FR_NO_FILE) res = FR_NO_PATH;
 	}
 	if (res != FR_OK) obj->fs = 0;		/* Invalidate the directory object if function faild */
-#if _FS_REENTRANT
 	else retain_object(fs);
-#endif
 
 	LEAVE_FF(fs, res);
 }
@@ -4334,9 +5063,7 @@ FRESULT f_closedir (
 #endif
 		{
 			dp->obj.fs = 0;			/* Invalidate directory object */
-#if _FS_REENTRANT
 			release_object(fs);
-#endif
 		}
 #if _FS_REENTRANT
 		unlock_fs(fs, FR_OK);		/* Unlock volume */
@@ -4383,21 +5110,26 @@ FRESULT f_readdir (
 
 FRESULT f_seekdir(
 	DIR *dj,		/* Pointer to the open directory object */
-	int offset		/* the seek offset */
+	int offset		/* Number of the item to continue with */
 )
 {
-	int i = 0;
+	FRESULT res;
+	FATFS *fs;
+	DEF_NAMBUF
 
-	if (dir_sdi(dj, 0) != FR_OK || offset < 0)
-		return FR_INT_ERR;
 
-	while(i < offset)
-	{
-		if(dir_read(dj, 0) != FR_OK || dir_next(dj, 0) != FR_OK)
-			return FR_INT_ERR;
-		i++;
-	} 
-	return FR_OK;
+	res = validate(&dj->obj, &fs);	/* Check validity of the directory object and lock the volume */
+	if (res == FR_OK) {
+		INIT_NAMBUF(fs);			/* dir_read() stores the names it passes */
+		res = (offset < 0) ? FR_INT_ERR : dir_sdi(dj, 0);
+		while (res == FR_OK && offset-- > 0) {
+			res = dir_read(dj, 0);
+			if (res == FR_OK) res = dir_next(dj, 0);
+		}
+		if (res == FR_NO_FILE) res = FR_OK;	/* At the end of the directory */
+		FREE_NAMBUF();
+	}
+	LEAVE_FF(fs, res);
 }
 
 #if _USE_FIND
@@ -4609,7 +5341,7 @@ FRESULT f_truncate (
 		fp->flag |= FA_MODIFIED;
 #if !_FS_TINY
 		if (res == FR_OK && (fp->flag & FA_DIRTY)) {
-			if (disk_write(fs->drv, fp->buf, fp->sect, 1) != RES_OK) {
+			if (data_write(fs, fp->buf, fp->sect, 1) != RES_OK) {
 				res = FR_DISK_ERR;
 			} else {
 				fp->flag &= (BYTE)~FA_DIRTY;
@@ -4730,9 +5462,9 @@ FRESULT f_mkdir (
 {
 	FRESULT res;
 	DIR dj;
+	_FDID sobj;
 	FATFS *fs;
 	BYTE *dir;
-	UINT n;
 	DWORD dsc, dcl, pcl, tm;
 	DEF_NAMBUF
 
@@ -4748,8 +5480,13 @@ FRESULT f_mkdir (
 			res = FR_INVALID_NAME;
 		}
 		if (res == FR_NO_FILE) {				/* Can create a new directory */
-			dcl = create_chain(&dj.obj, 0);		/* Allocate a cluster for the new directory table */
-			dj.obj.objsize = (DWORD)fs->csize * SS(fs);
+			/* The new table has its own object. dj.obj is the parent, whose
+			 * status and size dir_register() still needs. */
+			mem_set(&sobj, 0, sizeof sobj);
+			sobj.fs = fs;
+			dcl = create_chain(&sobj, 0, 0);		/* Allocate a cluster for the new directory table */
+			sobj.sclust = dcl;
+			sobj.objsize = (DWORD)fs->csize * SS(fs);
 			res = FR_OK;
 			if (dcl == 0) res = FR_DENIED;		/* No space to allocate a new cluster */
 			if (dcl == 1) res = FR_INT_ERR;
@@ -4758,9 +5495,9 @@ FRESULT f_mkdir (
 			tm = GET_FATTIME();
 			if (res == FR_OK) {					/* Initialize the new directory table */
 				dsc = clust2sect(fs, dcl);
+				res = dir_clear(fs, dcl);
 				dir = fs->win;
-				mem_set(dir, 0, SS(fs));
-				if (!_FS_EXFAT || fs->fs_type != FS_EXFAT) {
+				if (res == FR_OK && (!_FS_EXFAT || fs->fs_type != FS_EXFAT)) {
 					mem_set(dir + DIR_Name, ' ', 11);	/* Create "." entry */
 					dir[DIR_Name] = '.';
 					dir[DIR_Attr] = AM_DIR;
@@ -4770,13 +5507,7 @@ FRESULT f_mkdir (
 					dir[SZDIRE + 1] = '.'; pcl = dj.obj.sclust;
 					if (fs->fs_type == FS_FAT32 && pcl == fs->dirbase) pcl = 0;
 					st_clust(fs, dir + SZDIRE, pcl);
-				}
-				for (n = fs->csize; n; n--) {	/* Write dot entries and clear following sectors */
-					fs->winsect = dsc++;
-					fs->wflag = 1;
-					res = sync_window(fs);
-					if (res != FR_OK) break;
-					mem_set(dir, 0, SS(fs));
+					fs->winsect = dsc; fs->wflag = 1;
 				}
 			}
 			if (res == FR_OK) res = dir_register(&dj);	/* Register the object to the directoy */
@@ -4785,8 +5516,8 @@ FRESULT f_mkdir (
 				if (fs->fs_type == FS_EXFAT) {	/* Initialize directory entry block */
 					st_dword(fs->dirbuf + XDIR_ModTime, tm);	/* Created time */
 					st_dword(fs->dirbuf + XDIR_FstClus, dcl);	/* Table start cluster */
-					st_dword(fs->dirbuf + XDIR_FileSize, (DWORD)dj.obj.objsize);	/* File size needs to be valid */
-					st_dword(fs->dirbuf + XDIR_ValidFileSize, (DWORD)dj.obj.objsize);
+					st_dword(fs->dirbuf + XDIR_FileSize, (DWORD)sobj.objsize);	/* File size needs to be valid */
+					st_dword(fs->dirbuf + XDIR_ValidFileSize, (DWORD)sobj.objsize);
 					fs->dirbuf[XDIR_GenFlags] = 3;				/* Initialize the object flag (contiguous) */
 					fs->dirbuf[XDIR_Attr] = AM_DIR;				/* Attribute */
 					res = store_xdir(&dj);
@@ -4801,7 +5532,7 @@ FRESULT f_mkdir (
 				}
 				if (res == FR_OK) res = sync_fs(fs);
 			} else {
-				remove_chain(&dj.obj, dcl, 0);		/* Could not register, remove cluster chain */
+				remove_chain(&sobj, dcl, 0);		/* Could not register, remove cluster chain */
 			}
 		}
 		FREE_NAMBUF();
@@ -4854,6 +5585,11 @@ FRESULT f_rename (
 				}
 				if (res == FR_NO_FILE) { 				/* It is a valid path and no name collision */
 					res = dir_register(&djn);			/* Register the new entry */
+					/* An error between here and the removal of the old entry would leave two for the same clusters.
+					/  So have nothing left to be written that could cause one, and the old entry in the cache. */
+					if (res == FR_OK) res = sync_window(fs);
+					if (res == FR_OK) res = mc_flush(fs);
+					if (res == FR_OK) res = dir_prepare(&djo, djo.blk_ofs, djo.dptr);
 					if (res == FR_OK) {
 						nf = fs->dirbuf[XDIR_NumSec]; nn = fs->dirbuf[XDIR_NumName];
 						nh = ld_word(fs->dirbuf + XDIR_NameHash);
@@ -4862,6 +5598,10 @@ FRESULT f_rename (
 						st_word(fs->dirbuf + XDIR_NameHash, nh);
 /* Start of critical section where any interruption can cause a cross-link */
 						res = store_xdir(&djn);
+						if (res == FR_OK) {
+							res = dir_remove(&djo);		/* Remove old entry */
+							if (res != FR_OK) dir_remove(&djn);
+						}
 					}
 				}
 			} else
@@ -4876,7 +5616,18 @@ FRESULT f_rename (
 				if (res == FR_NO_FILE) { 				/* It is a valid path and no name collision */
 					res = dir_register(&djn);			/* Register the new entry */
 					if (res == FR_OK) {
+						djn.dir[DIR_Name] = DDEM;		/* Not visible yet: a power failure would leave an empty file with the new name */
+						res = sync_window(fs);			/* See above */
+						if (res == FR_OK) res = mc_flush(fs);
+#if _USE_LFN != 0
+						if (res == FR_OK && djo.blk_ofs != 0xFFFFFFFF) res = dir_prepare(&djo, djo.blk_ofs, djo.dptr);
+#endif
+						if (res == FR_OK) res = move_window(fs, djn.sect);
+						if (res != FR_OK) dir_unregister(&djn);
+					}
+					if (res == FR_OK) {
 						dir = djn.dir;					/* Copy information about object except name */
+						dir[DIR_Name] = djn.fn[0];
 						mem_cpy(dir + 13, buf + 2, 19);
 						dir[DIR_Attr] = buf[0] | AM_ARC;
 						fs->wflag = 1;
@@ -4894,15 +5645,12 @@ FRESULT f_rename (
 								}
 							}
 						}
+						if (res == FR_OK) res = dir_remove(&djo);	/* Remove old entry */
+						if (res != FR_OK) dir_unregister(&djn);
 					}
 				}
 			}
-			if (res == FR_OK) {
-				res = dir_remove(&djo);		/* Remove old entry */
-				if (res == FR_OK) {
-					res = sync_fs(fs);
-				}
-			}
+			if (res == FR_OK) res = sync_fs(fs);
 /* End of critical section */
 		}
 		FREE_NAMBUF();
@@ -5250,6 +5998,7 @@ FRESULT f_expand (
 	tcl = (DWORD)(fsz / n) + ((fsz & (n - 1)) ? 1 : 0);	/* Number of clusters required */
 	stcl = fs->last_clst; lclst = 0;
 	if (stcl < 2 || stcl >= fs->n_fatent) stcl = 2;
+	if (mc_reuse(fs) != FR_OK) LEAVE_FF(fs, FR_DISK_ERR);
 
 #if _FS_EXFAT
 	if (fs->fs_type == FS_EXFAT) {
@@ -5364,7 +6113,7 @@ FRESULT f_forward (
 		if (fp->sect != sect) {		/* Fill sector cache with file data */
 #if !_FS_READONLY
 			if (fp->flag & FA_DIRTY) {		/* Write-back dirty sector cache */
-				if (disk_write(fs->drv, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
+				if (data_write(fs, fp->buf, fp->sect, 1) != RES_OK) ABORT(fs, FR_DISK_ERR);
 				fp->flag &= (BYTE)~FA_DIRTY;
 			}
 #endif
@@ -5390,8 +6139,9 @@ FRESULT f_forward (
 /* Create FAT file system on the logical drive                           */
 /*-----------------------------------------------------------------------*/
 
-FRESULT f_mkfs (
-	const TCHAR* path,	/* Logical drive number */
+static
+FRESULT create_volume (
+	int vol,			/* Logical drive number */
 	BYTE opt,			/* Format option */
 	DWORD au,			/* Size of allocation unit [byte] */
 	void* work,			/* Pointer to working buffer */
@@ -5408,17 +6158,12 @@ FRESULT f_mkfs (
 	DWORD b_vol, b_fat, b_data;				/* Base LBA for volume, fat, data */
 	DWORD sz_vol, sz_rsv, sz_fat, sz_dir;	/* Size for volume, fat, dir, data */
 	UINT i;
-	int vol;
 	DSTATUS stat;
 #if _USE_TRIM || _FS_EXFAT
 	DWORD tbl[3];
 #endif
 
 
-	/* Check mounted drive and clear work area */
-	vol = get_ldnumber(&path);					/* Get target logical drive */
-	if (vol < 0) return FR_INVALID_DRIVE;
-	if (FatFs[vol]) FatFs[vol]->fs_type = 0;	/* Clear mounted volume */
 	pdrv = LD2PD(vol);	/* Physical drive */
 	part = LD2PT(vol);	/* Partition (0:create as new, 1-4:get from partition table) */
 
@@ -5496,7 +6241,8 @@ FRESULT f_mkfs (
 			if (sz_vol >= 0x4000000) au = 256;	/* >= 64Ms */
 		}
 		b_fat = b_vol + 32;										/* FAT start at offset 32 */
-		sz_fat = ((sz_vol / au + 2) * 4 + ss - 1) / ss;			/* Number of FAT sectors */
+		if (sz_vol / au > MAX_EXFAT) return FR_MKFS_ABORTED;	/* Too many clusters? */
+		sz_fat = (DWORD)((((QWORD)(sz_vol / au) + 2) * 4 + ss - 1) / ss);	/* Number of FAT sectors */
 		b_data = (b_fat + sz_fat + sz_blk - 1) & ~(sz_blk - 1);	/* Align data area to the erase block boundary */
 		if (b_data >= sz_vol / 2) return FR_MKFS_ABORTED;		/* Too small volume? */
 		n_clst = (sz_vol - (b_data - b_vol)) / au;				/* Number of clusters */
@@ -5505,6 +6251,10 @@ FRESULT f_mkfs (
 
 		szb_bit = (n_clst + 7) / 8;						/* Size of allocation bitmap */
 		tbl[0] = (szb_bit + au * ss - 1) / (au * ss);	/* Number of allocation bitmap clusters */
+
+		/* Remove the old volume, so that a format cut short does not leave a mix of the two that can be mounted */
+		mem_set(buf, 0, ss);
+		if (disk_write(pdrv, buf, b_vol, 1) != RES_OK || disk_write(pdrv, buf, b_vol + 12, 1) != RES_OK) return FR_DISK_ERR;
 
 		/* Create a compressed up-case table */
 		sect = b_data + au * tbl[0];	/* Table start sector */
@@ -5837,6 +6587,41 @@ FRESULT f_mkfs (
 	if (disk_ioctl(pdrv, CTRL_SYNC, 0) != RES_OK) return FR_DISK_ERR;
 
 	return FR_OK;
+}
+
+
+FRESULT f_mkfs (
+	const TCHAR* path,	/* Logical drive number */
+	BYTE opt,			/* Format option */
+	DWORD au,			/* Size of allocation unit [byte] */
+	void* work,			/* Pointer to working buffer */
+	UINT len			/* Size of working buffer */
+)
+{
+	FATFS *fs = 0;
+	FRESULT res;
+	int vol;
+
+
+	vol = get_ldnumber(&path);			/* Get target logical drive */
+	if (vol < 0) return FR_INVALID_DRIVE;
+#if _FS_REENTRANT						/* Others may be using it. They mount the new volume afterwards */
+	res = lock_volume((BYTE)vol, &fs);
+	if (res != FR_OK && res != FR_NOT_ENABLED) return res;
+#else
+	fs = FatFs[vol];
+#endif
+	if (fs) {							/* Clear mounted volume */
+		fs->fs_type = 0;
+		fs->wflag = 0;
+		mc_free(fs);
+	}
+	res = create_volume(vol, opt, au, work, len);
+#if _FS_REENTRANT
+	unlock_fs(fs, FR_OK);
+#endif
+
+	return res;
 }
 
 

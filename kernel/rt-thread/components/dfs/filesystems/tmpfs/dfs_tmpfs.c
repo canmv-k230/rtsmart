@@ -13,77 +13,351 @@
 #include <dfs_fs.h>
 #include <dfs_file.h>
 
-#ifdef RT_USING_LWP
-#include <lwp.h>
-#include <lwp_user_mm.h>
-#endif
-
 #include "dfs_tmpfs.h"
 
 #define DBG_TAG              "tmpfs"
 #define DBG_LVL              DBG_INFO
 #include <rtdbg.h>
 
-static int _path_separate(const char *path, char *parent_path, char *file_name)
+/* Guards the tree, the files' data and the open counts of every tmpfs mount. One
+ * for all: a mount's own lock could be freed by an unmount while the last close
+ * still releases it. */
+static struct rt_mutex tmpfs_mutex;
+
+static void tmpfs_lock(void)
 {
-    const char *path_p, *path_q;
+    rt_mutex_take(&tmpfs_mutex, RT_WAITING_FOREVER);
+}
 
-    RT_ASSERT(path[0] == '/');
+static void tmpfs_unlock(void)
+{
+    rt_mutex_release(&tmpfs_mutex);
+}
 
-    file_name[0] = '\0';
-    path_p = path_q = &path[1];
-__next_dir:
-    while (*path_q != '/' && *path_q != '\0')
+/* The functions named _locked are called with the lock held. */
+
+/* The entry that the first len characters of path name, NULL if there is none. */
+static struct tmpfs_file *_find_locked(struct tmpfs_sb *superblock, const char *path, rt_size_t len)
+{
+    struct tmpfs_file *file = &superblock->root;
+    const char *end = path + len;
+
+    while (file != NULL)
     {
-        path_q++;
-    }
-    if (path_q != path_p) /*sub dir*/
-    {
-        if (*path_q != '\0')
+        struct tmpfs_file *child = NULL;
+        const char *name;
+        rt_size_t name_len;
+        rt_list_t *list;
+
+        while (path < end && *path == '/')
+            path ++;
+        if (path == end)
+            return file;
+
+        name = path;
+        while (path < end && *path != '/')
+            path ++;
+        name_len = path - name;
+
+        rt_list_for_each(list, &file->subdirs)
         {
-            path_q++;
-            path_p = path_q;
-            goto __next_dir;
+            struct tmpfs_file *entry = rt_list_entry(list, struct tmpfs_file, sibling);
+
+            if (strlen(entry->name) == name_len && memcmp(entry->name, name, name_len) == 0)
+            {
+                child = entry;
+                break;
+            }
         }
-        else /* Last level dir */
-        {
-            rt_memcpy(parent_path, path, path_p - path - 1);
-            parent_path[path_p - path - 1] = '\0';
-            rt_memcpy(file_name, path_p, path_q - path_p);
-            file_name[path_q - path_p] = '\0';
-        }
+        file = child;
     }
-    if (parent_path[0] == 0)
-    {
-        parent_path[0] = '/';
-        parent_path[1] = '\0';
-    }
-    LOG_D("parent_path: %s", parent_path);
-    LOG_D("file_name: %s", file_name);
+
+    return NULL;
+}
+
+/* The directory a new entry at path goes into, and the entry's name. */
+static int _find_parent_locked(struct tmpfs_sb *superblock, const char *path,
+                               struct tmpfs_file **parent, const char **name)
+{
+    const char *slash = strrchr(path, '/');
+
+    if (slash == NULL || slash[1] == '\0')
+        return -ENOENT;
+    if (strlen(slash + 1) >= TMPFS_NAME_MAX)
+        return -ENAMETOOLONG;
+
+    *parent = _find_locked(superblock, path, slash - path);
+    if (*parent == NULL)
+        return -ENOENT;
+    if ((*parent)->type != TMPFS_TYPE_DIR)
+        return -ENOTDIR;
+    *name = slash + 1;
 
     return 0;
 }
 
-static int _get_subdir(const char *path, char *name)
+/*
+ * File operations
+ */
+
+static void *_realloc_locked(struct dfs_memfile *content, rt_size_t size)
 {
-    const char *subpath = path;
-    while (*subpath == '/' && *subpath)
-        subpath ++;
-    while (*subpath != '/' && *subpath)
-    {
-        *name = *subpath;
-        name ++;
-        subpath ++;
-    }
+    struct tmpfs_sb *superblock = rt_container_of(content, struct tmpfs_file, content)->sb;
+    void *data = rt_realloc(content->data, size);
+
+    if (data != NULL || size == 0)
+        superblock->df_size = superblock->df_size - content->size + size;
+
+    return data;
+}
+
+static int _create_locked(struct tmpfs_sb *superblock, const char *path,
+                          rt_uint32_t type, struct tmpfs_file **created)
+{
+    struct tmpfs_file *d_file, *p_file;
+    const char *name;
+    int result;
+
+    result = _find_parent_locked(superblock, path, &p_file, &name);
+    if (result < 0)
+        return result;
+
+    d_file = (struct tmpfs_file *)rt_calloc(1, sizeof(struct tmpfs_file));
+    if (d_file == NULL)
+        return -ENOMEM;
+
+    strcpy(d_file->name, name);
+    rt_list_init(&(d_file->subdirs));
+    rt_list_init(&(d_file->sibling));
+    d_file->sb   = superblock;
+    d_file->type = type;
+    d_file->content.realloc = _realloc_locked;
+
+    superblock->df_size += sizeof(struct tmpfs_file);
+    rt_list_insert_after(&(p_file->subdirs), &(d_file->sibling));
+    *created = d_file;
+
     return 0;
 }
 
-static int _free_subdir(struct tmpfs_file *dfile)
+/* An open of a path that is open already: DFS shares the fnode. */
+static int _open_again(struct dfs_fd *file)
+{
+    struct tmpfs_file *d_file = (struct tmpfs_file *)file->fnode->data;
+
+    /* The path exists (it is open). */
+    if ((file->flags & O_CREAT) && (file->flags & (O_EXCL | O_DIRECTORY)))
+        return -EEXIST;
+    if (file->fnode->type == FT_DIRECTORY)
+    {
+        if ((file->flags & O_ACCMODE) != O_RDONLY)
+            return -EISDIR;
+    }
+    else if (file->flags & O_DIRECTORY)
+        return -ENOTDIR;
+
+    tmpfs_lock();
+    dfs_memfile_open(file, &d_file->content);
+    tmpfs_unlock();
+
+    return 0;
+}
+
+int dfs_tmpfs_open(struct dfs_fd *file)
+{
+    struct tmpfs_sb *superblock;
+    struct tmpfs_file *d_file;
+    const char *path = file->fnode->path;
+    int result = 0;
+
+    RT_ASSERT(file->fnode->ref_count > 0);
+    if (file->fnode->ref_count > 1)
+    {
+        return _open_again(file);
+    }
+
+    superblock = (struct tmpfs_sb *)file->fnode->fs->data;
+    RT_ASSERT(superblock != NULL);
+
+    tmpfs_lock();
+
+    d_file = _find_locked(superblock, path, strlen(path));
+    if (d_file == NULL)
+    {
+        if (file->flags & O_CREAT)
+        {
+            if ((file->flags & O_DIRECTORY) && (file->flags & O_ACCMODE) != O_RDONLY)
+                result = -EISDIR;
+            else
+                result = _create_locked(superblock, path,
+                                        (file->flags & O_DIRECTORY) ? TMPFS_TYPE_DIR : TMPFS_TYPE_FILE,
+                                        &d_file);
+        }
+        else
+            result = -ENOENT;
+    }
+    /* O_CREAT|O_EXCL fails on an existing path; so does mkdir()
+     * (O_CREAT|O_DIRECTORY, which open() itself never passes). */
+    else if ((file->flags & O_CREAT) && (file->flags & (O_EXCL | O_DIRECTORY)))
+        result = -EEXIST;
+    if (result < 0)
+        goto __exit;
+
+    /* A directory opens read-only without O_DIRECTORY too, as POSIX has it. */
+    if (d_file->type == TMPFS_TYPE_DIR)
+    {
+        if ((file->flags & O_ACCMODE) != O_RDONLY)
+        {
+            result = -EISDIR;
+            goto __exit;
+        }
+        file->fnode->type = FT_DIRECTORY;
+    }
+    else
+    {
+        if (file->flags & O_DIRECTORY)
+        {
+            result = -ENOTDIR;
+            goto __exit;
+        }
+        file->fnode->type = FT_REGULAR;
+    }
+
+    /* From here on it is not deleted, until the last close. */
+    d_file->opens ++;
+    superblock->opens ++;
+    file->fnode->data = d_file;
+    dfs_memfile_open(file, &d_file->content);
+
+__exit:
+    tmpfs_unlock();
+
+    return result;
+}
+
+int dfs_tmpfs_close(struct dfs_fd *file)
+{
+    struct tmpfs_file *d_file;
+
+    if (file->fnode->type == FT_DIRECTORY)
+        dfs_name_list_free(file);
+
+    RT_ASSERT(file->fnode->ref_count > 0);
+    if (file->fnode->ref_count > 1)
+    {
+        return 0;
+    }
+
+    d_file = (struct tmpfs_file *)file->fnode->data;
+    if (d_file != NULL)
+    {
+        tmpfs_lock();
+        d_file->opens --;
+        d_file->sb->opens --;
+        tmpfs_unlock();
+    }
+    file->fnode->data = NULL;
+
+    return RT_EOK;
+}
+
+int dfs_tmpfs_ioctl(struct dfs_fd *file, int cmd, void *args)
+{
+    struct tmpfs_file *d_file = (struct tmpfs_file *)file->fnode->data;
+    int result;
+
+    RT_ASSERT(d_file != NULL);
+
+    if (cmd != RT_FIOFTRUNCATE)
+        return -EIO;
+    if (args == NULL || d_file->type != TMPFS_TYPE_FILE)
+        return -EINVAL;
+    if ((file->flags & O_ACCMODE) == O_RDONLY)
+        return -EBADF;
+
+    tmpfs_lock();
+    result = dfs_memfile_truncate(file, &d_file->content, *(off_t *)args);
+    tmpfs_unlock();
+
+    return result;
+}
+
+int dfs_tmpfs_read(struct dfs_fd *file, void *buf, size_t count)
+{
+    struct tmpfs_file *d_file = (struct tmpfs_file *)file->fnode->data;
+    int result;
+
+    RT_ASSERT(d_file != NULL);
+    if (file->fnode->type == FT_DIRECTORY || d_file->type == TMPFS_TYPE_DIR)
+        return -EISDIR;
+
+    tmpfs_lock();
+    result = dfs_memfile_read(file, &d_file->content, buf, count);
+    tmpfs_unlock();
+
+    return result;
+}
+
+int dfs_tmpfs_write(struct dfs_fd *fd, const void *buf, size_t count)
+{
+    struct tmpfs_file *d_file = (struct tmpfs_file *)fd->fnode->data;
+    int result;
+
+    RT_ASSERT(d_file != NULL);
+    if (fd->fnode->type == FT_DIRECTORY || d_file->type == TMPFS_TYPE_DIR)
+        return -EISDIR;
+
+    tmpfs_lock();
+    result = dfs_memfile_write(fd, &d_file->content, buf, count);
+    tmpfs_unlock();
+
+    return result;
+}
+
+static void _copy_names(struct dfs_fd *file, struct dfs_name_list *names)
+{
+    struct tmpfs_file *d_file = (struct tmpfs_file *)file->fnode->data;
+    rt_list_t *list;
+
+    RT_ASSERT(d_file != NULL);
+
+    tmpfs_lock();
+    rt_list_for_each(list, &d_file->subdirs)
+    {
+        struct tmpfs_file *entry = rt_list_entry(list, struct tmpfs_file, sibling);
+
+        dfs_name_list_add(names, entry->name, entry->type == TMPFS_TYPE_DIR ? DT_DIR : DT_REG);
+    }
+    tmpfs_unlock();
+}
+
+int dfs_tmpfs_getdents(struct dfs_fd *file,
+                       struct dirent *dirp,
+                       uint32_t    count)
+{
+    return dfs_name_list_getdents(file, dirp, count, _copy_names);
+}
+
+static const struct dfs_file_ops _tmp_fops =
+{
+    dfs_tmpfs_open,
+    dfs_tmpfs_close,
+    dfs_tmpfs_ioctl,
+    dfs_tmpfs_read,
+    dfs_tmpfs_write,
+    dfs_flush_none,
+    dfs_seek_any,
+    dfs_tmpfs_getdents,
+};
+
+/*
+ * File system operations
+ */
+
+static void _free_subdir_locked(struct tmpfs_file *dfile)
 {
     struct tmpfs_file *file;
     rt_list_t *list, *temp_list;
-
-    RT_DEFINE_SPINLOCK(lock);
 
     RT_ASSERT(dfile->type == TMPFS_TYPE_DIR);
 
@@ -92,19 +366,12 @@ static int _free_subdir(struct tmpfs_file *dfile)
         file = rt_list_entry(list, struct tmpfs_file, sibling);
         if (file->type == TMPFS_TYPE_DIR)
         {
-            _free_subdir(file);
+            _free_subdir_locked(file);
         }
-        if (file->data != NULL)
-        {
-            /* TODO: fix for rt-smart */
-            rt_free(file->data);
-        }
-        rt_hw_spin_lock(lock);
+        rt_free(file->content.data);
         rt_list_remove(&(file->sibling));
-        rt_hw_spin_unlock(lock);
         rt_free(file);
     }
-    return 0;
 }
 
 int dfs_tmpfs_mount(struct dfs_filesystem *fs,
@@ -114,6 +381,8 @@ int dfs_tmpfs_mount(struct dfs_filesystem *fs,
     struct tmpfs_sb *superblock;
 
     superblock = rt_calloc(1, sizeof(struct tmpfs_sb));
+    if (superblock == NULL)
+        return -ENOMEM;
     superblock->df_size = sizeof(struct tmpfs_sb);
     superblock->magic = TMPFS_MAGIC;
     rt_list_init(&superblock->sibling);
@@ -136,7 +405,14 @@ int dfs_tmpfs_unmount(struct dfs_filesystem *fs)
     superblock = (struct tmpfs_sb *)fs->data;
     RT_ASSERT(superblock != NULL);
 
-    _free_subdir(&(superblock->root));
+    tmpfs_lock();
+    if (superblock->opens != 0)
+    {
+        tmpfs_unlock();
+        return -EBUSY;
+    }
+    _free_subdir_locked(&(superblock->root));
+    tmpfs_unlock();
     rt_free(superblock);
 
     fs->data = NULL;
@@ -153,529 +429,124 @@ int dfs_tmpfs_statfs(struct dfs_filesystem *fs, struct statfs *buf)
     RT_ASSERT(buf != NULL);
 
     buf->f_bsize  = 512;
+    tmpfs_lock();
     buf->f_blocks = (superblock->df_size + 511) / 512;
+    tmpfs_unlock();
     buf->f_bfree  = 1;
 
     return RT_EOK;
 }
 
-int dfs_tmpfs_ioctl(struct dfs_fd *file, int cmd, void *args)
+int dfs_tmpfs_unlink(struct dfs_filesystem *fs, const char *path)
 {
-    struct tmpfs_file *d_file;
     struct tmpfs_sb *superblock;
-
-    d_file = (struct tmpfs_file *)file->fnode->data;
-    RT_ASSERT(d_file != NULL);
-
-    superblock = d_file->sb;
-    RT_ASSERT(superblock != NULL);
-
-    switch (cmd)
-    {
-    case RT_FIOFTRUNCATE:
-    {
-        off_t length;
-        rt_uint8_t *data = RT_NULL;
-        if (!args || d_file->type != TMPFS_TYPE_FILE) return -EINVAL;
-        if ((file->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
-        length = *(off_t *)args;
-        if (length < 0 || (off_t)(rt_size_t)length != length) return -EINVAL;
-        if (length)
-        {
-            data = rt_realloc(d_file->data, (rt_size_t)length);
-            if (!data) return -ENOSPC;
-            if ((rt_size_t)length > d_file->size)
-                rt_memset(data + d_file->size, 0, (rt_size_t)length - d_file->size);
-        }
-        else rt_free(d_file->data);
-        superblock->df_size = superblock->df_size - d_file->size + length;
-        d_file->data = data;
-        d_file->size = file->fnode->size = length;
-        return 0;
-    }
-#ifdef RT_USING_LWP
-    case RT_FIOMMAP2: 
-    {
-        struct dfs_mmap2_args *mmap2 = (struct dfs_mmap2_args *)args;
-        if (mmap2)
-        {
-            if (mmap2->length > file->fnode->size)
-            {
-                return -RT_ENOMEM;
-            }
-
-            LOG_D("tmpfile mmap ptr:%x , size:%d\n", d_file->data, mmap2->length);
-            mmap2->ret = lwp_map_user_phy(lwp_self(), RT_NULL, d_file->data, mmap2->length, 0);
-        }
-        return RT_EOK;
-        break;
-    }
-#endif
-    default:
-        break;
-    }
-    return -EIO;
-}
-
-struct tmpfs_file *dfs_tmpfs_lookup(struct tmpfs_sb  *superblock,
-                                      const char       *path,
-                                      rt_size_t        *size)
-{
-    const char *subpath, *curpath, *filename = RT_NULL;
-    char subdir_name[TMPFS_NAME_MAX];
-    struct tmpfs_file *file, *curfile;
-    rt_list_t *list;
-
-    RT_DEFINE_SPINLOCK(lock);
-
-    subpath = path;
-    while (*subpath == '/' && *subpath)
-        subpath ++;
-    if (! *subpath) /* is root directory */
-    {
-        *size = 0;
-        return &(superblock->root);
-    }
-
-    curpath = subpath;
-    curfile = &superblock->root;
-
-find_subpath:
-    while (*subpath != '/' && *subpath)
-        subpath ++;
-
-    if (! *subpath) /* is last directory */
-        filename = curpath;
-    else
-        subpath ++; /* skip '/' */
-
-    memset(subdir_name, 0, TMPFS_NAME_MAX);
-    _get_subdir(curpath, subdir_name);
-
-    rt_hw_spin_lock(lock);
-
-    rt_list_for_each(list, &curfile->subdirs)
-    {
-        file = rt_list_entry(list, struct tmpfs_file, sibling);
-        if (filename) /* find file */
-        {
-            if (rt_strcmp(file->name, filename) == 0)
-            {
-                *size = file->size;
-
-                rt_hw_spin_unlock(lock);
-                return file;
-            }
-        }
-        else if (rt_strcmp(file->name, subdir_name) == 0)
-        {
-            *size = file->size;
-            curpath = subpath;
-            curfile = file;
-            rt_hw_spin_unlock(lock);
-            goto find_subpath;
-        }
-    }
-    rt_hw_spin_unlock(lock);
-    /* not found */
-    return NULL;
-}
-
-int dfs_tmpfs_read(struct dfs_fd *file, void *buf, size_t count)
-{
-    rt_size_t length;
     struct tmpfs_file *d_file;
-
-    d_file = (struct tmpfs_file *)file->fnode->data;
-    RT_ASSERT(d_file != NULL);
-
-    if (file->pos >= (off_t)file->fnode->size) return 0;
-    if (count < file->fnode->size - file->pos)
-        length = count;
-    else
-        length = file->fnode->size - file->pos;
-
-    if (length > 0)
-        memcpy(buf, &(d_file->data[file->pos]), length);
-
-    /* update file current position */
-    file->pos += length;
-
-    return length;
-}
-
-
-int dfs_tmpfs_write(struct dfs_fd *fd, const void *buf, size_t count)
-{
-    struct tmpfs_file *d_file;
-    struct tmpfs_sb *superblock;
-
-    d_file = (struct tmpfs_file *)fd->fnode->data;
-    RT_ASSERT(d_file != NULL);
-
-    superblock = d_file->sb;
-    RT_ASSERT(superblock != NULL);
-
-    /* O_APPEND: every write goes to the end, not only the first. */
-    if (fd->flags & O_APPEND)
-        fd->pos = d_file->size;
-
-    if (count + fd->pos > fd->fnode->size)
-    {
-        rt_uint8_t *ptr;
-        ptr = rt_realloc(d_file->data, fd->pos + count);
-        if (ptr == NULL)
-        {
-            /* An error, not 0 bytes: stdio retries a 0-byte write forever. */
-            return -ENOSPC;
-        }
-
-        superblock->df_size += (fd->pos - d_file->size + count);
-        /* update d_file and file size */
-        if (fd->pos > (off_t)d_file->size)
-            rt_memset(ptr + d_file->size, 0, fd->pos - d_file->size);
-        d_file->data = ptr;
-        d_file->size = fd->pos + count;
-        fd->fnode->size = d_file->size;
-        LOG_D("tmpfile ptr:%x, size:%d", ptr, d_file->size);
-    }
-
-    if (count > 0)
-        memcpy(d_file->data + fd->pos, buf, count);
-
-    /* update file current position */
-    fd->pos += count;
-
-    return count;
-}
-
-int dfs_tmpfs_lseek(struct dfs_fd *file, off_t offset)
-{
-    /* A directory's position is an entry offset (getdents d_off). */
-    if (file->fnode->type == FT_DIRECTORY)
-    {
-        file->pos = offset;
-        return (int)file->pos;
-    }
-    if (offset >= 0)
-    {
-        file->pos = offset;
-
-        return file->pos;
-    }
-
-    return -EIO;
-}
-
-int dfs_tmpfs_close(struct dfs_fd *file)
-{
-    RT_ASSERT(file->fnode->ref_count > 0);
-    if (file->fnode->ref_count > 1)
-    {
-        return 0;
-    }
-
-    file->fnode->data = NULL;
-
-    return RT_EOK;
-}
-
-int dfs_tmpfs_open(struct dfs_fd *file)
-{
-    rt_size_t size;
-    struct tmpfs_sb *superblock;
-    struct tmpfs_file *d_file, *p_file;
-    struct dfs_filesystem *fs;
-    char parent_path[DFS_PATH_MAX],file_name[TMPFS_NAME_MAX];
-
-    RT_DEFINE_SPINLOCK(lock);
-
-    RT_ASSERT(file->fnode->ref_count > 0);
-    if (file->fnode->ref_count > 1)
-    {
-        /* The path exists (it is open). */
-        if ((file->flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
-            return -EEXIST;
-        if (file->fnode->type == FT_DIRECTORY)
-        {
-            if ((file->flags & O_ACCMODE) != O_RDONLY)
-                return -EISDIR;
-        }
-        else if (file->flags & O_DIRECTORY)
-            return -ENOTDIR;
-        file->pos = (file->flags & O_APPEND) ? file->fnode->size : 0;
-        return 0;
-    }
-
-    fs = file->fnode->fs;
+    int result = RT_EOK;
 
     superblock = (struct tmpfs_sb *)fs->data;
     RT_ASSERT(superblock != NULL);
 
-    /* find file */
-    d_file = dfs_tmpfs_lookup(superblock, file->fnode->path, &size);
-    if (d_file == NULL && !(file->flags & O_CREAT))
-        return -ENOENT;
-
-    /* O_CREAT|O_EXCL fails on an existing path; so does mkdir()
-     * (O_CREAT|O_DIRECTORY, which open() itself never passes). */
-    if (d_file != NULL && (file->flags & O_CREAT) &&
-        (file->flags & (O_EXCL | O_DIRECTORY)))
-        return -EEXIST;
-
-    /* Creates a new file. */
-    if (file->flags & O_CREAT)
-    {
-        if (d_file == NULL) {
-            /* find parent file */
-            _path_separate(file->fnode->path, parent_path, file_name);
-            if (file_name[0] == '\0') /* it's root dir */
-                return -ENOENT;
-
-            /* open parent directory */
-            p_file = dfs_tmpfs_lookup(superblock, parent_path, &size);
-            if (p_file == NULL)
-                return -ENOENT;
-
-            /* create a file entry */
-            d_file = (struct tmpfs_file *)rt_calloc(1, sizeof(struct tmpfs_file));
-            if (d_file == NULL) {
-                return -ENOMEM;
-            }
-            strncpy(d_file->name, file_name, TMPFS_NAME_MAX);
-
-            rt_list_init(&(d_file->subdirs));
-            rt_list_init(&(d_file->sibling));
-            d_file->data = NULL;
-            d_file->size = 0;
-            d_file->sb   = superblock;
-            if (file->flags & O_DIRECTORY) {
-                d_file->type = TMPFS_TYPE_DIR;
-            }
-            else {
-                d_file->type = TMPFS_TYPE_FILE;
-            }
-            /* With the list change: first opens of different paths run
-             * at the same time now (dfs_file.c). */
-            rt_hw_spin_lock(lock);
-            superblock->df_size += sizeof(struct tmpfs_file);
-            rt_list_insert_after(&(p_file->subdirs), &(d_file->sibling));
-            rt_hw_spin_unlock(lock);
-        }
-    }
-    /* Creates a new file.
-        * If the file is existing, it is truncated and overwritten.
-        */
-    if ((file->flags & O_TRUNC) && d_file->type == TMPFS_TYPE_FILE &&
-        (file->flags & O_ACCMODE) != O_RDONLY)
-    {
-        superblock->df_size -= d_file->size;
-        d_file->size = 0;
-        if (d_file->data != NULL)
-        {
-            /* ToDo: fix for rt-smart. */
-            rt_free(d_file->data);
-            d_file->data = NULL;
-        }
-    }
-
-    /* fill file. A directory opens read-only without O_DIRECTORY too, as
-     * POSIX has it; the errors were ENOMEM. */
-    if (d_file->type == TMPFS_TYPE_DIR)
-    {
-        if ((file->flags & O_ACCMODE) != O_RDONLY)
-            return -EISDIR;
-        file->fnode->type = FT_DIRECTORY;
-    }
+    tmpfs_lock();
+    d_file = _find_locked(superblock, path, strlen(path));
+    if (d_file == NULL)
+        result = -ENOENT;
+    else if (d_file == &superblock->root || d_file->opens != 0)
+        result = -EBUSY;
+    else if (!rt_list_isempty(&(d_file->subdirs)))
+        result = -ENOTEMPTY;
     else
     {
-        if (file->flags & O_DIRECTORY)
-        {
-            return -ENOTDIR;
-        }
-        file->fnode->type = FT_REGULAR;
+        dfs_memfile_resize(&d_file->content, 0);
+        superblock->df_size -= sizeof(struct tmpfs_file);
+        rt_list_remove(&(d_file->sibling));
+        rt_free(d_file);
     }
+    tmpfs_unlock();
 
-    file->fnode->data = d_file;
-    file->fnode->size = d_file->size;
-    if (file->flags & O_APPEND)
-    {
-        file->pos = file->fnode->size;
-    }
-    else
-    {
-        file->pos = 0;
-    }
-
-    return 0;
+    return result;
 }
 
 int dfs_tmpfs_stat(struct dfs_filesystem *fs,
                    const char            *path,
                    struct stat           *st)
 {
-    rt_size_t size;
     struct tmpfs_file *d_file;
     struct tmpfs_sb *superblock;
 
     superblock = (struct tmpfs_sb *)fs->data;
-    d_file = dfs_tmpfs_lookup(superblock, path, &size);
 
+    tmpfs_lock();
+    d_file = _find_locked(superblock, path, strlen(path));
     if (d_file == NULL)
-        return -ENOENT;
-
-    st->st_dev = 0;
-    st->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH |
-                  S_IWUSR | S_IWGRP | S_IWOTH;
-    if (d_file->type == TMPFS_TYPE_DIR)
     {
-        st->st_mode &= ~S_IFREG;
-        st->st_mode |= S_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;
+        tmpfs_unlock();
+        return -ENOENT;
     }
 
-    st->st_size = d_file->size;
-    st->st_mtime = 0;
+    dfs_stat_fill(st, d_file->type == TMPFS_TYPE_DIR ? S_IFDIR : S_IFREG, d_file->content.size);
+    tmpfs_unlock();
 
     return RT_EOK;
 }
 
-int dfs_tmpfs_getdents(struct dfs_fd *file,
-                       struct dirent *dirp,
-                       uint32_t    count)
+/* @open: or an open file is busy. */
+static int _rename(struct dfs_filesystem *fs, const char *oldpath,
+                   const char *newpath, rt_bool_t open)
 {
-    rt_size_t index, end;
-    struct dirent *d;
-    struct tmpfs_file *d_file, *n_file;
-    rt_list_t *list;
+    struct tmpfs_file *d_file, *p_file;
     struct tmpfs_sb *superblock;
-
-    d_file = (struct tmpfs_file *)file->fnode->data;
-
-    superblock  = d_file->sb;
-    RT_ASSERT(superblock != RT_NULL);
-
-    /* make integer count */
-    count = (count / sizeof(struct dirent));
-    if (count == 0)
-        return -EINVAL;
-
-    /* file->pos counts sizeof(struct dirent) per entry, as on the other
-     * filesystems: lseek()/seekdir() take a getdents d_off. */
-    end = (rt_size_t)(file->pos / sizeof(struct dirent)) + count;
-    index = 0;
-    count = 0;
-
-    rt_list_for_each(list, &d_file->subdirs)
-    {
-        n_file = rt_list_entry(list, struct tmpfs_file, sibling);
-        if (index >= (rt_size_t)(file->pos / sizeof(struct dirent)))
-        {
-            d = dirp + count;
-            /* The entry's type: this read the listed directory's, so every
-             * entry of /tmp, /etc and /dev/shm read as DT_DIR. */
-            d->d_type = n_file->type == TMPFS_TYPE_DIR ? DT_DIR : DT_REG;
-            d->d_namlen = RT_NAME_MAX;
-            d->d_reclen = (rt_uint16_t)sizeof(struct dirent);
-            rt_strncpy(d->d_name, n_file->name, TMPFS_NAME_MAX);
-
-            count += 1;
-            file->pos += sizeof(struct dirent);
-        }
-        index += 1;
-        if (index >= end)
-        {
-            break;
-        }
-    }
-
-    return count * sizeof(struct dirent);
-}
-
-int dfs_tmpfs_unlink(struct dfs_filesystem *fs, const char *path)
-{
-    rt_size_t size;
-    struct tmpfs_sb *superblock;
-    struct tmpfs_file *d_file;
-
-    RT_DEFINE_SPINLOCK(lock);
+    const char *name;
+    int result = RT_EOK;
 
     superblock = (struct tmpfs_sb *)fs->data;
     RT_ASSERT(superblock != NULL);
 
-    d_file = dfs_tmpfs_lookup(superblock, path, &size);
+    /* The mount point itself: DFS has no path below it. */
+    if (oldpath == NULL || newpath == NULL)
+        return -EBUSY;
+
+    tmpfs_lock();
+    d_file = _find_locked(superblock, oldpath, strlen(oldpath));
     if (d_file == NULL)
-        return -ENOENT;
+        result = -ENOENT;
+    else if (d_file == &superblock->root || (d_file->opens != 0 && !open))
+        result = -EBUSY;
+    else if (_find_locked(superblock, newpath, strlen(newpath)) != NULL)
+        result = -EEXIST;
+    /* A directory cannot go below itself. */
+    else if (strncmp(newpath, oldpath, strlen(oldpath)) == 0 && newpath[strlen(oldpath)] == '/')
+        result = -EINVAL;
+    else
+        result = _find_parent_locked(superblock, newpath, &p_file, &name);
 
-    rt_hw_spin_lock(lock);
-    rt_list_remove(&(d_file->sibling));
-    rt_hw_spin_unlock(lock);
+    if (result == RT_EOK)
+    {
+        strcpy(d_file->name, name);
+        rt_list_remove(&(d_file->sibling));
+        rt_list_insert_after(&(p_file->subdirs), &(d_file->sibling));
+    }
+    tmpfs_unlock();
 
-    if (d_file->data != NULL)
-        rt_free(d_file->data);
-    rt_free(d_file);
-
-    return RT_EOK;
+    return result;
 }
 
 int dfs_tmpfs_rename(struct dfs_filesystem *fs,
                      const char            *oldpath,
                      const char            *newpath)
 {
-    struct tmpfs_file *d_file, *p_file;
-    struct tmpfs_sb *superblock;
-    rt_size_t size;
-    char parent_path[DFS_PATH_MAX],file_name[TMPFS_NAME_MAX];
-
-    RT_DEFINE_SPINLOCK(lock);
-
-    superblock = (struct tmpfs_sb *)fs->data;
-    RT_ASSERT(superblock != NULL);
-
-    d_file = dfs_tmpfs_lookup(superblock, newpath, &size);
-    if (d_file != NULL)
-        return -EEXIST;
-
-    d_file = dfs_tmpfs_lookup(superblock, oldpath, &size);
-    if (d_file == NULL)
-        return -ENOENT;
-
-    /* find parent file */
-    _path_separate(newpath, parent_path, file_name);
-    if (file_name[0] == '\0') /* it's root dir */
-        return -ENOENT;
-    /* open parent directory */
-    p_file = dfs_tmpfs_lookup(superblock, parent_path, &size);
-    RT_ASSERT(p_file != NULL);
-
-    rt_hw_spin_lock(lock);
-    rt_list_remove(&(d_file->sibling));
-    rt_hw_spin_unlock(lock);
-
-    strncpy(d_file->name, file_name, TMPFS_NAME_MAX);
-
-    rt_hw_spin_lock(lock);
-    rt_list_insert_after(&(p_file->subdirs), &(d_file->sibling));
-    rt_hw_spin_unlock(lock);
-
-    return RT_EOK;
+    return _rename(fs, oldpath, newpath, RT_FALSE);
 }
 
-static const struct dfs_file_ops _tmp_fops =
+static int dfs_tmpfs_rename_open(struct dfs_filesystem *fs, struct dfs_fnode *fnode,
+                                 const char *newpath)
 {
-    dfs_tmpfs_open,
-    dfs_tmpfs_close,
-    dfs_tmpfs_ioctl,
-    dfs_tmpfs_read,
-    dfs_tmpfs_write,
-    NULL, /* flush */
-    dfs_tmpfs_lseek,
-    dfs_tmpfs_getdents,
-};
+    return _rename(fs, fnode->path, newpath, RT_TRUE);
+}
 
 static const struct dfs_filesystem_ops _tmpfs =
 {
     "tmp",
-    DFS_FS_FLAG_DEFAULT,
+    DFS_FS_FLAG_DEFAULT | DFS_FS_FLAG_LSEEK_POS,
     &_tmp_fops,
 
     dfs_tmpfs_mount,
@@ -686,10 +557,13 @@ static const struct dfs_filesystem_ops _tmpfs =
     dfs_tmpfs_unlink,
     dfs_tmpfs_stat,
     dfs_tmpfs_rename,
+    dfs_tmpfs_rename_open,
 };
 
 int dfs_tmpfs_init(void)
 {
+    rt_mutex_init(&tmpfs_mutex, "tmpfs", RT_IPC_FLAG_PRIO);
+
     /* register tmp file system */
     dfs_register(&_tmpfs);
 
