@@ -275,6 +275,7 @@ static int usbh_audio_ctrl_connect(struct usbh_hubport *hport, uint8_t intf)
     uint8_t feature_unit_offset = 0;
     uint8_t format_offset = 0;
     uint8_t *p;
+    uint16_t remaining;
 
     struct usbh_audio *audio_class = usbh_audio_class_alloc();
     if (audio_class == NULL) {
@@ -284,32 +285,57 @@ static int usbh_audio_ctrl_connect(struct usbh_hubport *hport, uint8_t intf)
 
     audio_class->hport = hport;
     audio_class->ctrl_intf = intf;
-    audio_class->num_of_intf_altsettings = hport->config.intf[intf + 1].altsetting_num;
+    if (usbh_intf_slot_valid(hport, intf + 1)) {
+        audio_class->num_of_intf_altsettings = hport->config.intf[intf + 1].altsetting_num;
+    }
+    /* for terminals that are neither a microphone nor a speaker, e.g. headphones */
+    for (size_t i = 0; i < ARRAY_SIZE(audio_class->module); i++) {
+        audio_class->module[i].name = "unknown";
+    }
 
     hport->config.intf[intf].priv = audio_class;
 
     p = hport->raw_config_desc;
-    while (p[DESC_bLength]) {
+    remaining = hport->config.config_desc.wTotalLength;
+    while (remaining >= 2 && p[DESC_bLength] >= 2 && p[DESC_bLength] <= remaining) {
         switch (p[DESC_bDescriptorType]) {
             case USB_DESCRIPTOR_TYPE_INTERFACE_ASSOCIATION:
-                cur_iface_count = p[3];
+                if (p[DESC_bLength] >= 4) {
+                    cur_iface_count = p[3];
+                }
                 break;
             case USB_DESCRIPTOR_TYPE_INTERFACE:
+                if (p[DESC_bLength] < USB_SIZEOF_INTERFACE_DESC) {
+                    cur_iface = 0xff; /* skip its descriptors as well */
+                    break;
+                }
                 cur_iface = p[INTF_DESC_bInterfaceNumber];
                 cur_alt_setting = p[INTF_DESC_bAlternateSetting];
+                if (cur_alt_setting >= CONFIG_USBHOST_MAX_INTF_ALTSETTINGS) {
+                    cur_iface = 0xff; /* ignored by usbh_core.c as well */
+                }
                 break;
             case USB_DESCRIPTOR_TYPE_ENDPOINT:
                 break;
             case AUDIO_INTERFACE_DESCRIPTOR_TYPE:
+                if (cur_iface == 0xff || p[DESC_bLength] < 3) {
+                    break;
+                }
                 if (cur_iface == audio_class->ctrl_intf) {
                     switch (p[DESC_bDescriptorSubType]) {
                         case AUDIO_CONTROL_HEADER: {
                             struct audio_cs_if_ac_header_descriptor *desc = (struct audio_cs_if_ac_header_descriptor *)p;
+                            if (desc->bLength < sizeof(*desc)) {
+                                break;
+                            }
                             audio_class->bcdADC = desc->bcdADC;
                             audio_class->bInCollection = desc->bInCollection;
                         } break;
                         case AUDIO_CONTROL_INPUT_TERMINAL: {
                             struct audio_cs_if_ac_input_terminal_descriptor *desc = (struct audio_cs_if_ac_input_terminal_descriptor *)p;
+                            if (desc->bLength < sizeof(*desc) || input_offset >= ARRAY_SIZE(audio_class->module)) {
+                                break;
+                            }
 
                             audio_class->module[input_offset].input_terminal_id = desc->bTerminalID;
                             audio_class->module[input_offset].input_terminal_type = desc->wTerminalType;
@@ -323,9 +349,11 @@ static int usbh_audio_ctrl_connect(struct usbh_hubport *hport, uint8_t intf)
                             }
                             input_offset++;
                         } break;
-                            break;
                         case AUDIO_CONTROL_OUTPUT_TERMINAL: {
                             struct audio_cs_if_ac_output_terminal_descriptor *desc = (struct audio_cs_if_ac_output_terminal_descriptor *)p;
+                            if (desc->bLength < sizeof(*desc) || output_offset >= ARRAY_SIZE(audio_class->module)) {
+                                break;
+                            }
                             audio_class->module[output_offset].output_terminal_id = desc->bTerminalID;
                             audio_class->module[output_offset].output_terminal_type = desc->wTerminalType;
                             if (desc->wTerminalType == AUDIO_TERMINAL_STREAMING) {
@@ -338,6 +366,13 @@ static int usbh_audio_ctrl_connect(struct usbh_hubport *hport, uint8_t intf)
                         } break;
                         case AUDIO_CONTROL_FEATURE_UNIT: {
                             struct audio_cs_if_ac_feature_unit_descriptor *desc = (struct audio_cs_if_ac_feature_unit_descriptor *)p;
+                            if (desc->bLength < sizeof(*desc) || desc->bLength < 6 + desc->bControlSize) {
+                                break;
+                            }
+                            if (feature_unit_offset >= ARRAY_SIZE(audio_class->module) ||
+                                desc->bControlSize > sizeof(audio_class->module[0].feature_unit_controls)) {
+                                break;
+                            }
                             audio_class->module[feature_unit_offset].feature_unit_id = desc->bUnitID;
                             audio_class->module[feature_unit_offset].feature_unit_controlsize = desc->bControlSize;
 
@@ -359,19 +394,30 @@ static int usbh_audio_ctrl_connect(struct usbh_hubport *hport, uint8_t intf)
                             break;
                         case AUDIO_STREAMING_FORMAT_TYPE: {
                             struct audio_cs_if_as_format_type_descriptor *desc = (struct audio_cs_if_as_format_type_descriptor *)p;
+                            if (desc->bLength < sizeof(*desc) || desc->bLength < AUDIO_SIZEOF_FORMAT_TYPE_DESC(desc->bSamFreqType) ||
+                                format_offset >= ARRAY_SIZE(audio_class->module)) {
+                                break;
+                            }
+
+                            uint8_t sampfreq_num = desc->bSamFreqType;
+                            if (sampfreq_num > ARRAY_SIZE(audio_class->module[0].altsetting[0].sampfreq)) {
+                                /* common in real devices: keep the first ones */
+                                sampfreq_num = ARRAY_SIZE(audio_class->module[0].altsetting[0].sampfreq);
+                                USB_LOG_WRN("Interface %u: only %u of %u sampling rates used\r\n", cur_iface, sampfreq_num, desc->bSamFreqType);
+                            }
 
                             audio_class->module[format_offset].data_intf = cur_iface;
                             audio_class->module[format_offset].altsetting[cur_alt_setting].channels = desc->bNrChannels;
                             audio_class->module[format_offset].altsetting[cur_alt_setting].format_type = desc->bFormatType;
                             audio_class->module[format_offset].altsetting[cur_alt_setting].bitresolution = desc->bBitResolution;
-                            audio_class->module[format_offset].altsetting[cur_alt_setting].sampfreq_num = desc->bSamFreqType;
+                            audio_class->module[format_offset].altsetting[cur_alt_setting].sampfreq_num = sampfreq_num;
 
-                            for (uint8_t j = 0; j < desc->bSamFreqType; j++) {
-                                audio_class->module[format_offset].altsetting[cur_alt_setting].sampfreq[j] = (uint32_t)(p[10 + j] << 16) |
-                                                                                                             (uint32_t)(p[9 + j] << 8) |
-                                                                                                             (uint32_t)(p[8 + j] << 0);
+                            for (uint8_t j = 0; j < sampfreq_num; j++) {
+                                audio_class->module[format_offset].altsetting[cur_alt_setting].sampfreq[j] = (uint32_t)(p[10 + 3 * j] << 16) |
+                                                                                                             (uint32_t)(p[9 + 3 * j] << 8) |
+                                                                                                             (uint32_t)(p[8 + 3 * j] << 0);
                             }
-                            if (cur_alt_setting == (hport->config.intf[intf + 1].altsetting_num - 1)) {
+                            if (cur_alt_setting == (audio_class->num_of_intf_altsettings - 1)) {
                                 format_offset++;
                             }
                         } break;
@@ -384,6 +430,7 @@ static int usbh_audio_ctrl_connect(struct usbh_hubport *hport, uint8_t intf)
                 break;
         }
         /* skip to next descriptor */
+        remaining -= p[DESC_bLength];
         p += p[DESC_bLength];
     }
 

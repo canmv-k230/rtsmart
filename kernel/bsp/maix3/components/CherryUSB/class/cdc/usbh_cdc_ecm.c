@@ -52,7 +52,8 @@ static bool usbh_cdc_ecm_can_xmit(struct usbh_cdc_ecm *cdc_ecm_class)
     return usbh_cdc_ecm_is_active(cdc_ecm_class) &&
            cdc_ecm_class->connect_status &&
            cdc_ecm_class->hport &&
-           cdc_ecm_class->bulkout;
+           cdc_ecm_class->bulkout &&
+           USB_GET_MAXPACKETSIZE(cdc_ecm_class->bulkout->wMaxPacketSize) != 0;
 }
 
 static void usbh_cdc_ecm_handle_rx_error(struct usbh_cdc_ecm *cdc_ecm_class)
@@ -102,6 +103,7 @@ static int usbh_cdc_ecm_connect(struct usbh_hubport *hport, uint8_t intf)
     uint8_t altsetting = 0;
     char mac_buffer[12];
     uint8_t *p;
+    uint16_t remaining;
     uint8_t cur_iface = 0xff;
     uint8_t mac_str_idx = 0xff;
 
@@ -124,14 +126,19 @@ static int usbh_cdc_ecm_connect(struct usbh_hubport *hport, uint8_t intf)
     hport->config.intf[intf + 1].priv = NULL;
 
     p = hport->raw_config_desc;
-    while (p[DESC_bLength]) {
+    remaining = hport->config.config_desc.wTotalLength;
+    while (remaining >= 2 && p[DESC_bLength] >= 2 && p[DESC_bLength] <= remaining) {
         switch (p[DESC_bDescriptorType]) {
             case USB_DESCRIPTOR_TYPE_INTERFACE:
+                if (p[DESC_bLength] < USB_SIZEOF_INTERFACE_DESC) {
+                    break;
+                }
                 cur_iface = p[INTF_DESC_bInterfaceNumber];
                 //cur_alt_setting = p[INTF_DESC_bAlternateSetting];
                 break;
             case CDC_CS_INTERFACE:
-                if ((cur_iface == cdc_ecm_class->ctrl_intf) && p[DESC_bDescriptorSubType] == CDC_FUNC_DESC_ETHERNET_NETWORKING) {
+                if ((cur_iface == cdc_ecm_class->ctrl_intf) && p[DESC_bLength] >= sizeof(struct cdc_eth_descriptor) &&
+                    p[DESC_bDescriptorSubType] == CDC_FUNC_DESC_ETHERNET_NETWORKING) {
                     struct cdc_eth_descriptor *desc = (struct cdc_eth_descriptor *)p;
                     mac_str_idx = desc->iMACAddress;
                     cdc_ecm_class->max_segment_size = desc->wMaxSegmentSize;
@@ -143,6 +150,7 @@ static int usbh_cdc_ecm_connect(struct usbh_hubport *hport, uint8_t intf)
                 break;
         }
         /* skip to next descriptor */
+        remaining -= p[DESC_bLength];
         p += p[DESC_bLength];
     }
 
@@ -315,18 +323,33 @@ find_class:
         }
 
         uint32_t max_pkt = USB_GET_MAXPACKETSIZE(g_cdc_ecm_class.bulkin->wMaxPacketSize);
+        if (max_pkt == 0) {
+            USB_LOG_ERR("CDC ECM bulk in endpoint has no packet size\r\n");
+            usbh_cdc_ecm_set_link_state(&g_cdc_ecm_class, false);
+            goto delete;
+        }
+        /*
+         * Ask for a whole frame at once; a short packet ends it early. With one
+         * request per USB packet the device is read too slowly: its buffer
+         * fills up in a burst, and it drops frames.
+         *
+         * Whole packets, or the controller writes past the request. Not
+         * USB_ALIGN_UP: the device chooses the packet size, and it need not be a
+         * power of two.
+         */
+        uint32_t xfer_len = (CONFIG_USBHOST_CDC_ECM_ETH_MAX_SEGSZE + max_pkt - 1) / max_pkt * max_pkt;
 
-        if (g_cdc_ecm_rx_length + max_pkt > sizeof(g_cdc_ecm_rx_buffer)) {
+        if (g_cdc_ecm_rx_length + xfer_len > sizeof(g_cdc_ecm_rx_buffer)) {
             USB_LOG_ERR("CDC ECM RX overflow, dropping frame (len=%u)\r\n", g_cdc_ecm_rx_length);
             /* Drain remaining packets of this frame until short packet (end of frame) */
             for (int drain = 0; drain < 128; drain++) {
-                usbh_bulk_urb_fill(&g_cdc_ecm_class.bulkin_urb, g_cdc_ecm_class.hport, g_cdc_ecm_class.bulkin, g_cdc_ecm_rx_buffer, max_pkt, USB_OSAL_WAITING_FOREVER, NULL, NULL);
+                usbh_bulk_urb_fill(&g_cdc_ecm_class.bulkin_urb, g_cdc_ecm_class.hport, g_cdc_ecm_class.bulkin, g_cdc_ecm_rx_buffer, xfer_len, USB_OSAL_WAITING_FOREVER, NULL, NULL);
                 ret = usbh_submit_urb(&g_cdc_ecm_class.bulkin_urb);
                 if (ret < 0) {
                     usbh_cdc_ecm_handle_rx_error(&g_cdc_ecm_class);
                     goto find_class;
                 }
-                if (g_cdc_ecm_class.bulkin_urb.actual_length != max_pkt) {
+                if (g_cdc_ecm_class.bulkin_urb.actual_length != xfer_len) {
                     break; /* Short packet = end of frame */
                 }
             }
@@ -334,7 +357,7 @@ find_class:
             continue;
         }
 
-        usbh_bulk_urb_fill(&g_cdc_ecm_class.bulkin_urb, g_cdc_ecm_class.hport, g_cdc_ecm_class.bulkin, &g_cdc_ecm_rx_buffer[g_cdc_ecm_rx_length], max_pkt, USB_OSAL_WAITING_FOREVER, NULL, NULL);
+        usbh_bulk_urb_fill(&g_cdc_ecm_class.bulkin_urb, g_cdc_ecm_class.hport, g_cdc_ecm_class.bulkin, &g_cdc_ecm_rx_buffer[g_cdc_ecm_rx_length], xfer_len, USB_OSAL_WAITING_FOREVER, NULL, NULL);
         ret = usbh_submit_urb(&g_cdc_ecm_class.bulkin_urb);
         if (ret < 0) {
             usbh_cdc_ecm_handle_rx_error(&g_cdc_ecm_class);
@@ -343,12 +366,18 @@ find_class:
 
         g_cdc_ecm_rx_length += g_cdc_ecm_class.bulkin_urb.actual_length;
 
-        if (g_cdc_ecm_class.bulkin_urb.actual_length != max_pkt) {
+        if (g_cdc_ecm_class.bulkin_urb.actual_length != xfer_len) {
             USB_LOG_DBG("rxlen:%d\r\n", g_cdc_ecm_rx_length);
 
             p = pbuf_alloc(PBUF_RAW, g_cdc_ecm_rx_length, PBUF_POOL);
+            if (p == NULL) {
+                /* The pool is full of data that applications have not read yet: use
+                 * the heap, or no frame gets through until they read. */
+                p = pbuf_alloc(PBUF_RAW, g_cdc_ecm_rx_length, PBUF_RAM);
+            }
             if (p != NULL) {
-                usb_memcpy(p->payload, (uint8_t *)g_cdc_ecm_rx_buffer, g_cdc_ecm_rx_length);
+                /* A frame can span several pool pbufs. */
+                pbuf_take(p, (uint8_t *)g_cdc_ecm_rx_buffer, g_cdc_ecm_rx_length);
                 g_cdc_ecm_rx_length = 0;
 
                 err = netif->input(p, netif);

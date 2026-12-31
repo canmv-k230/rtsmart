@@ -418,6 +418,9 @@ static int usbh_hub_connect(struct usbh_hubport *hport, uint8_t intf)
     hub->parent = hport;
     hub->bus = hport->bus;
 
+    /* Set before the first return: on an error the caller frees the hub through it. */
+    hport->config.intf[intf].priv = hub;
+
 #ifdef CHERRY_USB_HC_DRV_DWC2
     uint16_t wHubCharacteristics;
 
@@ -484,8 +487,6 @@ static int usbh_hub_connect(struct usbh_hubport *hport, uint8_t intf)
         break;
     }
 #endif
-
-    hport->config.intf[intf].priv = hub;
 
     ret = _usbh_hub_get_hub_descriptor(hub, (uint8_t *)&hub->hub_desc);
     if (ret < 0) {
@@ -645,6 +646,56 @@ static bool usbh_hub_recover_unresponsive(struct usbh_hub *hub, int err)
     return usbh_hubport_reenumerate(hub->parent) >= 0;
 }
 
+/* Prepare the child of a port (0-based) that has just been reset and enabled. */
+static int usbh_hubport_setup(struct usbh_hub *hub, uint8_t port, uint8_t speed)
+{
+    struct usbh_hubport *child = &hub->child[port];
+
+    usbh_hubport_reset(child);
+    child->parent = hub;
+    child->connected = true;
+    child->port = port + 1;
+    child->speed = speed;
+    child->bus = hub->bus;
+    if (child->mutex == NULL) {
+        child->mutex = usb_osal_mutex_create();
+    }
+    if (child->mutex == NULL) {
+        USB_LOG_ERR("Failed to create port %u mutex\r\n", port + 1);
+        return -USB_ERR_NOMEM;
+    }
+#ifdef CHERRY_USB_HC_DRV_DWC2
+    if (hub->parent) {
+        if (speed != USB_SPEED_HIGH &&
+            hub->parent->speed == USB_SPEED_HIGH) {
+            if (!hub->tt.hub) {
+                USB_LOG_ERR("parent hub has no TT\n");
+                return -USB_ERR_INVAL;
+            }
+            child->tt = &hub->tt;
+            child->ttport = port + 1;
+        }
+    } else {
+        child->tt = &hub->tt;
+        child->ttport = 1;
+    }
+#endif
+    return 0;
+}
+
+/*
+ * Give up on the device of a port (0-based) that has been reset. It still answers
+ * to address 0, where the next device of this bus starts, so cut it off. Not on
+ * the root port: it has no other device, and only a reset enables it again.
+ */
+static void usbh_hub_port_give_up(struct usbh_hub *hub, uint8_t port)
+{
+    usbh_hubport_release(&hub->child[port]);
+    if (!hub->is_roothub) {
+        usbh_hub_clear_feature(hub, port + 1, HUB_PORT_FEATURE_ENABLE);
+    }
+}
+
 static void usbh_hub_events(struct usbh_hub *hub)
 {
     struct usbh_hubport *child;
@@ -746,6 +797,25 @@ static void usbh_hub_events(struct usbh_hub *hub)
                                 hub->bus->busid, hub->index, port + 1);
                 }
             }
+        } else if (hub->is_roothub &&
+                   !(portchange & HUB_PORT_STATUS_C_CONNECTION) &&
+                   !(portstatus & HUB_PORT_STATUS_ENABLE) &&
+                   (portstatus & HUB_PORT_STATUS_CONNECTION)) {
+            /*
+             * The controller disabled its own port, so every device on the bus
+             * is cut off. Not rate-limited: only a port reset helps, and the
+             * port may lead to an on-board hub that nobody can replug. This code
+             * never disables the root port, so its state alone is proof: the
+             * change bit can be used up by a reset, and there is no child if it
+             * happened during the last enumeration attempt.
+             */
+            USB_LOG_WRN("Bus %u, root port %u disabled by the controller (babble or port error), status:0x%04x; re-enumerating\r\n",
+                        hub->bus->busid, port + 1, portstatus);
+            if (!hub->child[port].connected) {
+                /* Do not keep a device that causes this every time in a reset storm. */
+                usb_osal_msleep(HUB_PORT_RESET_BOUNCE_DELAY);
+            }
+            forced = true;
         }
 
         if (portchange & HUB_PORT_STATUS_C_CONNECTION) {
@@ -793,7 +863,8 @@ static void usbh_hub_events(struct usbh_hub *hub)
             /** check if debounce ok */
             if (!forced && debouncestable < HUB_DEBOUNCE_STABLE) {
                 USB_LOG_ERR("Failed to debounce port %u\r\n", port + 1);
-                break;
+                /* Not break: a forced event of another port would be lost. */
+                continue;
             }
 
             /* Last, check connect status */
@@ -801,9 +872,14 @@ static void usbh_hub_events(struct usbh_hub *hub)
                 if (forced) {
                     USB_LOG_INFO("Re-enumerating Bus %u, Hub %u, Port %u\r\n",
                                  hub->bus->busid, hub->index, port + 1);
-                    child = &hub->child[port];
-                    usbh_hubport_release(child);
                 }
+                /*
+                 * Before the reset, also after a short disconnect: once the port
+                 * is enabled again, the drivers of the old devices could start
+                 * transfers on it.
+                 */
+                child = &hub->child[port];
+                usbh_hubport_release(child);
                 bool connection_bounced = false;
 
                 for (uint8_t reset_retry = 0; reset_retry < HUB_PORT_RESET_RETRIES; reset_retry++) {
@@ -859,6 +935,7 @@ static void usbh_hub_events(struct usbh_hub *hub)
                     }
                 }
                 if (ret < 0) {
+                    usbh_hub_port_give_up(hub, port);
                     continue;
                 }
 
@@ -897,7 +974,7 @@ static void usbh_hub_events(struct usbh_hub *hub)
                     /*
                      * A full/low-speed device behind a high-speed hub needs
                      * split transactions, which DWC2 descriptor DMA cannot
-                     * issue. Every attempt would fail: leave the port alone and
+                     * issue. Every attempt would fail: switch the port off and
                      * report it once per connected device.
                      */
                     if (hub->parent && speed != USB_SPEED_HIGH &&
@@ -908,41 +985,16 @@ static void usbh_hub_events(struct usbh_hub *hub)
                             USB_LOG_WRN("Bus %u, Hub %u, Port %u: %s device needs split transactions, which descriptor DMA cannot do; not enumerating it\r\n",
                                         hub->bus->busid, hub->index, port + 1, speed_table[speed]);
                         }
+                        usbh_hub_clear_feature(hub, port + 1, HUB_PORT_FEATURE_ENABLE);
                         continue;
                     }
 #endif
 
-                    usbh_hubport_reset(child);
-                    child->parent = hub;
-                    child->connected = true;
-                    child->port = port + 1;
-                    child->speed = speed;
-                    child->bus = hub->bus;
-                    if (child->mutex == NULL) {
-                        child->mutex = usb_osal_mutex_create();
-                    }
-                    if (child->mutex == NULL) {
-                        child->connected = false;
-                        USB_LOG_ERR("Failed to create port %u mutex\r\n",
-                                    port + 1);
+                    ret = usbh_hubport_setup(hub, port, speed);
+                    if (ret < 0) {
+                        usbh_hub_port_give_up(hub, port);
                         continue;
                     }
-#ifdef CHERRY_USB_HC_DRV_DWC2
-                    if (hub->parent) {
-                        if (speed != USB_SPEED_HIGH &&
-                            hub->parent->speed == USB_SPEED_HIGH) {
-                            if (!hub->tt.hub) {
-                                USB_LOG_ERR("parent hub has no TT\n");
-                                continue;
-                            }
-                            child->tt = &hub->tt;
-                            child->ttport = port + 1;
-                        }
-                    } else {
-                        child->tt = &hub->tt;
-                        child->ttport = 1;
-                    }
-#endif
                     USB_LOG_INFO("New %s device on Bus %u, Hub %u, Port %u connected\r\n", speed_table[speed], hub->bus->busid, hub->index, port + 1);
 
                     /* create disposable thread to enumerate device on current hport, do not block hub thread */
@@ -995,46 +1047,18 @@ static void usbh_hub_events(struct usbh_hub *hub)
                             break;
                         }
 
-                        usbh_hubport_reset(child);
-                        child->parent = hub;
-                        child->connected = true;
-                        child->port = port + 1;
-                        child->speed = speed;
-                        child->bus = hub->bus;
-                        if (child->mutex == NULL) {
-                            child->mutex = usb_osal_mutex_create();
-                        }
-                        if (child->mutex == NULL) {
-                            child->connected = false;
-                            ret = -USB_ERR_NOMEM;
+                        ret = usbh_hubport_setup(hub, port, speed);
+                        if (ret < 0)
                             break;
-                        }
-#ifdef CHERRY_USB_HC_DRV_DWC2
-                        if (hub->parent) {
-                            if (speed != USB_SPEED_HIGH &&
-                                hub->parent->speed == USB_SPEED_HIGH) {
-                                if (!hub->tt.hub) {
-                                    ret = -USB_ERR_INVAL;
-                                    break;
-                                }
-                                child->tt = &hub->tt;
-                                child->ttport = port + 1;
-                            }
-                        } else {
-                            child->tt = &hub->tt;
-                            child->ttport = 1;
-                        }
-#endif
                     }
                     if (ret < 0) {
-                        usbh_hubport_release(child);
-                        USB_LOG_ERR("Port %u enumerate fail\r\n", child->port);
+                        usbh_hub_port_give_up(hub, port);
+                        USB_LOG_ERR("Port %u enumerate fail\r\n", port + 1);
                     }
 #endif
                 } else {
-                    child = &hub->child[port];
-                    /** release child sources */
-                    usbh_hubport_release(child);
+                    /* Can be enabled here, if the connection bounced. */
+                    usbh_hub_port_give_up(hub, port);
 
                     if (portstatus & HUB_PORT_STATUS_CONNECTION) {
                         USB_LOG_WRN("Port %u failed to enable after %u reset attempts, status:0x%04x, change:0x%04x\r\n",
@@ -1063,9 +1087,53 @@ static void usbh_hub_events(struct usbh_hub *hub)
 #endif
 }
 
+static uint32_t usbh_hub_event_bit(struct usbh_bus *bus, struct usbh_hub *hub)
+{
+#if CONFIG_USBHOST_MAX_EXTHUBS > 0
+    /* Not hub->index: a hub released in the meantime has lost it. */
+    if (hub != &bus->hcd.roothub) {
+        return 2U << (hub - g_hub_class);
+    }
+#endif
+    return 1U;
+}
+
+/*
+ * A hub reports a pending change again and again while the hub thread is busy.
+ * Queue each hub only once: otherwise its repeats fill hub_mq, and the event of
+ * another hub, such as an error of the root port, is lost.
+ */
+static int usbh_hub_queue_event(struct usbh_hub *hub)
+{
+    struct usbh_bus *bus = hub->bus;
+    uint32_t bit = usbh_hub_event_bit(bus, hub);
+    bool queued;
+    size_t flags;
+    int ret;
+
+    /* The send can switch to the hub thread at once, so mark it before. */
+    flags = usb_osal_enter_critical_section();
+    queued = (bus->hub_events & bit) != 0;
+    bus->hub_events |= bit;
+    usb_osal_leave_critical_section(flags);
+
+    if (queued) {
+        return 0;
+    }
+
+    ret = usb_osal_mq_send(bus->hub_mq, (uintptr_t)hub);
+    if (ret < 0) {
+        flags = usb_osal_enter_critical_section();
+        bus->hub_events &= ~bit;
+        usb_osal_leave_critical_section(flags);
+    }
+    return ret;
+}
+
 static void usbh_hub_thread(void *argument)
 {
     struct usbh_hub *hub;
+    size_t flags;
     int ret = 0;
 
     struct usbh_bus *bus = (struct usbh_bus *)argument;
@@ -1075,13 +1143,16 @@ static void usbh_hub_thread(void *argument)
         if (ret < 0) {
             continue;
         }
+        flags = usb_osal_enter_critical_section();
+        bus->hub_events &= ~usbh_hub_event_bit(bus, hub);
+        usb_osal_leave_critical_section(flags);
         usbh_hub_events(hub);
     }
 }
 
 void usbh_hub_thread_wakeup(struct usbh_hub *hub)
 {
-    usb_osal_mq_send(hub->bus->hub_mq, (uintptr_t)hub);
+    usbh_hub_queue_event(hub);
 }
 
 int usbh_hubport_reenumerate(struct usbh_hubport *hport)
@@ -1114,7 +1185,7 @@ int usbh_hubport_reenumerate(struct usbh_hubport *hport)
     if (pending) {
         return 0;
     }
-    ret = usb_osal_mq_send(hub->bus->hub_mq, (uintptr_t)hub);
+    ret = usbh_hub_queue_event(hub);
     if (ret < 0) {
         flags = usb_osal_enter_critical_section();
         hub->force_reenumerate &= ~mask;
@@ -1128,6 +1199,7 @@ int usbh_hub_initialize(struct usbh_bus *bus)
     char thread_name[32] = { 0 };
     int ret;
 
+    bus->hub_events = 0;
     bus->hub_mq = usb_osal_mq_create(7);
     if (bus->hub_mq == NULL) {
         USB_LOG_ERR("Failed to create hub mq\r\n");

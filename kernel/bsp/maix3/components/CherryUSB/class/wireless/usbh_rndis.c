@@ -478,6 +478,11 @@ find_class:
 
             if (pmsg->MessageType == REMOTE_NDIS_PACKET_MSG) {
                 p = pbuf_alloc(PBUF_RAW, pmsg->DataLength, PBUF_POOL);
+                if (p == NULL) {
+                    /* The pool is full of data that applications have not read yet: use
+                     * the heap, or no frame gets through until they read. */
+                    p = pbuf_alloc(PBUF_RAW, pmsg->DataLength, PBUF_RAM);
+                }
                 if (p != NULL) {
                     payload_offset = 0;
                     for (q = p; q != NULL; q = q->next) {

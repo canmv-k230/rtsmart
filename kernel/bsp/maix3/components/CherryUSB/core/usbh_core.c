@@ -211,7 +211,8 @@ static int parse_config_descriptor(struct usbh_hubport *hport, struct usb_config
 #endif
         hport->config.config_desc.bLength = desc->bLength;
         hport->config.config_desc.bDescriptorType = desc->bDescriptorType;
-        hport->config.config_desc.wTotalLength = desc->wTotalLength;
+        /* The size of raw_config_desc. The device may give another value now. */
+        hport->config.config_desc.wTotalLength = length;
         hport->config.config_desc.bNumInterfaces = desc->bNumInterfaces;
         hport->config.config_desc.bConfigurationValue = desc->bConfigurationValue;
         hport->config.config_desc.iConfiguration = desc->iConfiguration;
@@ -225,33 +226,38 @@ static int parse_config_descriptor(struct usbh_hubport *hport, struct usb_config
 
         usb_memset(hport->config.intf, 0, sizeof(struct usbh_interface) * CONFIG_USBHOST_MAX_INTERFACES);
 
-        while (p[DESC_bLength] && (desc_len <= length)) {
+        while ((length - desc_len >= 2) && (p[DESC_bLength] >= 2) && (p[DESC_bLength] <= length - desc_len)) {
             switch (p[DESC_bDescriptorType]) {
                 case USB_DESCRIPTOR_TYPE_INTERFACE:
+                    if (p[DESC_bLength] < USB_SIZEOF_INTERFACE_DESC) {
+                        cur_iface = 0xff; /* skip its endpoints as well */
+                        break;
+                    }
                     intf_desc = (struct usb_interface_descriptor *)p;
                     cur_iface = intf_desc->bInterfaceNumber;
                     cur_alt_setting = intf_desc->bAlternateSetting;
                     cur_ep_num = intf_desc->bNumEndpoints;
                     cur_ep = 0;
                     if (cur_iface > (CONFIG_USBHOST_MAX_INTERFACES - 1)) {
-                        USB_LOG_ERR("Interface num overflow\r\n");
-                        while (1) {
-                        }
-                    }
-                    if (cur_alt_setting > (CONFIG_USBHOST_MAX_INTF_ALTSETTINGS - 1)) {
-                        USB_LOG_ERR("Interface altsetting num overflow\r\n");
-                        while (1) {
-                        }
+                        USB_LOG_ERR("Interface number %u is not supported, max %u\r\n", cur_iface, CONFIG_USBHOST_MAX_INTERFACES - 1);
+                        return -USB_ERR_RANGE;
                     }
                     if (cur_ep_num > CONFIG_USBHOST_MAX_ENDPOINTS) {
-                        USB_LOG_ERR("Endpoint num overflow\r\n");
-                        while (1) {
-                        }
+                        USB_LOG_ERR("Interface %u: %u endpoints, max %u\r\n", cur_iface, cur_ep_num, CONFIG_USBHOST_MAX_ENDPOINTS);
+                        return -USB_ERR_RANGE;
+                    }
+                    if (cur_alt_setting > (CONFIG_USBHOST_MAX_INTF_ALTSETTINGS - 1)) {
+                        USB_LOG_WRN("Interface %u: altsetting %u ignored, max %u\r\n", cur_iface, cur_alt_setting, CONFIG_USBHOST_MAX_INTF_ALTSETTINGS - 1);
+                        cur_iface = 0xff; /* skip its endpoints as well */
+                        break;
                     }
                     usb_memcpy(&hport->config.intf[cur_iface].altsetting[cur_alt_setting].intf_desc, intf_desc, 9);
                     hport->config.intf[cur_iface].altsetting_num = cur_alt_setting + 1;
                     break;
                 case USB_DESCRIPTOR_TYPE_ENDPOINT:
+                    if (cur_iface == 0xff || cur_ep >= CONFIG_USBHOST_MAX_ENDPOINTS || p[DESC_bLength] < USB_SIZEOF_ENDPOINT_DESC) {
+                        break;
+                    }
                     ep_desc = (struct usb_endpoint_descriptor *)p;
                     usb_memcpy(&hport->config.intf[cur_iface].altsetting[cur_alt_setting].ep[cur_ep].ep_desc, ep_desc, 7);
                     cur_ep++;
@@ -261,8 +267,8 @@ static int parse_config_descriptor(struct usbh_hubport *hport, struct usb_config
                     break;
             }
             /* skip to next descriptor */
-            p += p[DESC_bLength];
             desc_len += p[DESC_bLength];
+            p += p[DESC_bLength];
         }
     }
     return 0;
@@ -447,6 +453,13 @@ int usbh_enumerate(struct usbh_hubport *hport)
         USB_LOG_ERR("Failed to get device descriptor,errorcode:%d\r\n", ret);
         goto errout;
     }
+    /* The length includes the setup packet. What was not received is still in the
+     * buffer from an earlier descriptor, maybe of another device. */
+    if (ret < USB_SIZEOF_SETUP_PACKET + 8) {
+        USB_LOG_ERR("Device descriptor too short: %d bytes\r\n", ret - USB_SIZEOF_SETUP_PACKET);
+        ret = -USB_ERR_INVAL;
+        goto errout;
+    }
 
     parse_device_descriptor(hport, (struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid], 8);
 
@@ -468,6 +481,7 @@ int usbh_enumerate(struct usbh_hubport *hport)
         if ((hport->speed == USB_SPEED_LOW) ||
             !(ep_mps == 8 || ep_mps == 16 || ep_mps == 32 || ep_mps == 64)) {
             USB_LOG_ERR("Invalid ep0 maxpacket: %d\n", ep_mps);
+            ret = -USB_ERR_INVAL;
             goto errout;
         }
 
@@ -485,6 +499,7 @@ int usbh_enumerate(struct usbh_hubport *hport)
     dev_addr = usbh_get_xhci_devaddr(hport->ep0);
     if (dev_addr < 0) {
         USB_LOG_ERR("Failed to allocate devaddr,errorcode:%d\r\n", dev_addr);
+        ret = dev_addr;
         goto errout;
     }
 #else
@@ -492,6 +507,7 @@ int usbh_enumerate(struct usbh_hubport *hport)
     dev_addr = usbh_allocate_devaddr(&hport->bus->devgen);
     if (dev_addr < 0) {
         USB_LOG_ERR("Failed to allocate devaddr,errorcode:%d\r\n", dev_addr);
+        ret = dev_addr;
         goto errout;
     }
 #endif
@@ -530,18 +546,20 @@ int usbh_enumerate(struct usbh_hubport *hport)
         }
 
         dev_desc = (struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid];
-        if (dev_desc->bLength == USB_SIZEOF_DEVICE_DESC &&
+        if (ret >= USB_SIZEOF_SETUP_PACKET + USB_SIZEOF_DEVICE_DESC &&
+            dev_desc->bLength == USB_SIZEOF_DEVICE_DESC &&
             dev_desc->bDescriptorType == USB_DESCRIPTOR_TYPE_DEVICE &&
             dev_desc->idVendor != 0)
             break;
 
-        USB_LOG_WRN("Device descriptor corrupt (VID=0x%04x bLen=%u bType=%u) attempt %u, retrying\r\n",
-                    dev_desc->idVendor, dev_desc->bLength, dev_desc->bDescriptorType, dev_attempt + 1);
+        USB_LOG_WRN("Device descriptor corrupt (%d bytes, VID=0x%04x bLen=%u bType=%u) attempt %u, retrying\r\n",
+                    ret - USB_SIZEOF_SETUP_PACKET, dev_desc->idVendor, dev_desc->bLength, dev_desc->bDescriptorType, dev_attempt + 1);
         usb_osal_msleep(10);
     }
 
     dev_desc = (struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid];
-    if (dev_desc->idVendor == 0 && dev_desc->idProduct == 0) {
+    if (ret < USB_SIZEOF_SETUP_PACKET + USB_SIZEOF_DEVICE_DESC ||
+        (dev_desc->idVendor == 0 && dev_desc->idProduct == 0)) {
         USB_LOG_ERR("Device descriptor still corrupt after retries\r\n");
         ret = -USB_ERR_INVAL;
         goto errout;
@@ -580,12 +598,18 @@ int usbh_enumerate(struct usbh_hubport *hport)
             goto errout;
         }
 
-        if (ep0_request_buffer[hport->bus->busid][0] == USB_SIZEOF_CONFIG_DESC)
+        if (ret >= USB_SIZEOF_SETUP_PACKET + USB_SIZEOF_CONFIG_DESC &&
+            ep0_request_buffer[hport->bus->busid][0] == USB_SIZEOF_CONFIG_DESC)
             break;
 
-        USB_LOG_WRN("Config header bLength 0x%02x invalid (attempt %u), retrying\r\n",
-                    ep0_request_buffer[hport->bus->busid][0], cfg_attempt + 1);
+        USB_LOG_WRN("Config header invalid, %d bytes, bLength 0x%02x (attempt %u), retrying\r\n",
+                    ret - USB_SIZEOF_SETUP_PACKET, ep0_request_buffer[hport->bus->busid][0], cfg_attempt + 1);
+        ret = -USB_ERR_INVAL;
         usb_osal_msleep(5);
+    }
+    if (ret < 0) {
+        USB_LOG_ERR("No valid config header after retries\r\n");
+        goto errout;
     }
 
     parse_config_descriptor(hport, (struct usb_configuration_descriptor *)ep0_request_buffer[hport->bus->busid], USB_SIZEOF_CONFIG_DESC);
@@ -609,6 +633,20 @@ int usbh_enumerate(struct usbh_hubport *hport)
     if (ret < 0) {
         USB_LOG_ERR("Failed to get full config descriptor,errorcode:%d\r\n", ret);
         goto errout;
+    }
+
+    /*
+     * Use only what was received. Some devices announce more than they have, so a
+     * short descriptor is no error by itself, as in Linux.
+     */
+    if (ret < USB_SIZEOF_SETUP_PACKET + USB_SIZEOF_CONFIG_DESC) {
+        USB_LOG_ERR("Config descriptor too short: %d bytes\r\n", ret - USB_SIZEOF_SETUP_PACKET);
+        ret = -USB_ERR_INVAL;
+        goto errout;
+    }
+    if (ret - USB_SIZEOF_SETUP_PACKET < wTotalLength) {
+        USB_LOG_WRN("Config descriptor has %d of %u bytes\r\n", ret - USB_SIZEOF_SETUP_PACKET, wTotalLength);
+        wTotalLength = ret - USB_SIZEOF_SETUP_PACKET;
     }
 
     ret = parse_config_descriptor(hport, (struct usb_configuration_descriptor *)ep0_request_buffer[hport->bus->busid], wTotalLength);

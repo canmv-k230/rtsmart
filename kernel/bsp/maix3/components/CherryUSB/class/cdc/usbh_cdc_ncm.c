@@ -53,7 +53,8 @@ static bool usbh_cdc_ncm_can_xmit(struct usbh_cdc_ncm *cdc_ncm_class)
     return usbh_cdc_ncm_is_active(cdc_ncm_class) &&
            cdc_ncm_class->connect_status &&
            cdc_ncm_class->hport &&
-           cdc_ncm_class->bulkout;
+           cdc_ncm_class->bulkout &&
+           USB_GET_MAXPACKETSIZE(cdc_ncm_class->bulkout->wMaxPacketSize) != 0;
 }
 
 static void usbh_cdc_ncm_handle_rx_error(struct usbh_cdc_ncm *cdc_ncm_class)
@@ -70,20 +71,35 @@ static int usbh_cdc_ncm_get_ntb_parameters(struct usbh_cdc_ncm *cdc_ncm_class, s
     setup->bRequest = CDC_REQUEST_GET_NTB_PARAMETERS;
     setup->wValue = 0;
     setup->wIndex = cdc_ncm_class->ctrl_intf;
-    setup->wLength = 28;
+    setup->wLength = sizeof(struct cdc_ncm_ntb_parameters);
 
     ret = usbh_control_transfer(cdc_ncm_class->hport, setup, g_cdc_ncm_buf);
     if (ret < 0) {
         return ret;
     }
 
-    if (ret < 8 || ret > sizeof(g_cdc_ncm_buf)) {
+    /* The length includes the setup packet. */
+    if (ret != (int)(USB_SIZEOF_SETUP_PACKET + sizeof(struct cdc_ncm_ntb_parameters))) {
         USB_LOG_ERR("CDC NCM NTB parameter length invalid: %d\r\n", ret);
         return -USB_ERR_IO;
     }
 
-    usb_memcpy((uint8_t *)param, g_cdc_ncm_buf, ret - 8);
+    usb_memcpy((uint8_t *)param, g_cdc_ncm_buf, sizeof(struct cdc_ncm_ntb_parameters));
     return 0;
+}
+
+static int usbh_cdc_ncm_set_ntb_input_size(struct usbh_cdc_ncm *cdc_ncm_class, uint32_t size)
+{
+    struct usb_setup_packet *setup = cdc_ncm_class->hport->setup;
+
+    setup->bmRequestType = USB_REQUEST_DIR_OUT | USB_REQUEST_CLASS | USB_REQUEST_RECIPIENT_INTERFACE;
+    setup->bRequest = CDC_REQUEST_SET_NTB_INPUT_SIZE;
+    setup->wValue = 0;
+    setup->wIndex = cdc_ncm_class->ctrl_intf;
+    setup->wLength = sizeof(size);
+
+    usb_memcpy(g_cdc_ncm_buf, &size, sizeof(size));
+    return usbh_control_transfer(cdc_ncm_class->hport, setup, g_cdc_ncm_buf);
 }
 
 static void print_ntb_parameters(struct cdc_ncm_ntb_parameters *param)
@@ -134,6 +150,7 @@ static int usbh_cdc_ncm_connect(struct usbh_hubport *hport, uint8_t intf)
     uint8_t altsetting = 0;
     char mac_buffer[12];
     uint8_t *p;
+    uint16_t remaining;
     uint8_t cur_iface = 0xff;
     uint8_t mac_str_idx = 0xff;
 
@@ -156,14 +173,19 @@ static int usbh_cdc_ncm_connect(struct usbh_hubport *hport, uint8_t intf)
     hport->config.intf[intf + 1].priv = NULL;
 
     p = hport->raw_config_desc;
-    while (p[DESC_bLength]) {
+    remaining = hport->config.config_desc.wTotalLength;
+    while (remaining >= 2 && p[DESC_bLength] >= 2 && p[DESC_bLength] <= remaining) {
         switch (p[DESC_bDescriptorType]) {
             case USB_DESCRIPTOR_TYPE_INTERFACE:
+                if (p[DESC_bLength] < USB_SIZEOF_INTERFACE_DESC) {
+                    break;
+                }
                 cur_iface = p[INTF_DESC_bInterfaceNumber];
                 //cur_alt_setting = p[INTF_DESC_bAlternateSetting];
                 break;
             case CDC_CS_INTERFACE:
-                if ((cur_iface == cdc_ncm_class->ctrl_intf) && p[DESC_bDescriptorSubType] == CDC_FUNC_DESC_ETHERNET_NETWORKING) {
+                if ((cur_iface == cdc_ncm_class->ctrl_intf) && p[DESC_bLength] >= sizeof(struct cdc_eth_descriptor) &&
+                    p[DESC_bDescriptorSubType] == CDC_FUNC_DESC_ETHERNET_NETWORKING) {
                     struct cdc_eth_descriptor *desc = (struct cdc_eth_descriptor *)p;
                     mac_str_idx = desc->iMACAddress;
                     cdc_ncm_class->max_segment_size = desc->wMaxSegmentSize;
@@ -175,6 +197,7 @@ static int usbh_cdc_ncm_connect(struct usbh_hubport *hport, uint8_t intf)
                 break;
         }
         /* skip to next descriptor */
+        remaining -= p[DESC_bLength];
         p += p[DESC_bLength];
     }
 
@@ -219,6 +242,15 @@ get_mac:
         return ret;
     }
     print_ntb_parameters(&cdc_ncm_class->ntb_param);
+
+    /* Blocks must fit the receive buffer. Only allowed before the data interface is enabled. */
+    if (cdc_ncm_class->ntb_param.dwNtbInMaxSize > sizeof(g_cdc_ncm_rx_buffer)) {
+        if (usbh_cdc_ncm_set_ntb_input_size(cdc_ncm_class, sizeof(g_cdc_ncm_rx_buffer)) < 0) {
+            USB_LOG_WRN("CDC NCM block size limit refused, larger blocks will be dropped\r\n");
+        } else {
+            cdc_ncm_class->ntb_param.dwNtbInMaxSize = sizeof(g_cdc_ncm_rx_buffer);
+        }
+    }
 
     /* enable int ep */
     ep_desc = &hport->config.intf[intf].altsetting[0].ep[0].ep_desc;
@@ -340,19 +372,42 @@ find_class:
             goto find_class;
         }
 
+        /*
+         * Ask for one block of the largest size. A smaller one ends with a short
+         * packet, one of exactly that size does not. With one request per USB
+         * packet the device is read too slowly: its buffer fills up in a burst,
+         * and it drops frames.
+         */
+        uint32_t ntb_max = g_cdc_ncm_class.ntb_param.dwNtbInMaxSize;
+        if (ntb_max == 0 || ntb_max > sizeof(g_cdc_ncm_rx_buffer)) {
+            ntb_max = sizeof(g_cdc_ncm_rx_buffer);
+        }
         uint32_t max_pkt = USB_GET_MAXPACKETSIZE(g_cdc_ncm_class.bulkin->wMaxPacketSize);
+        if (max_pkt == 0) {
+            USB_LOG_ERR("CDC NCM bulk in endpoint has no packet size\r\n");
+            usbh_cdc_ncm_set_link_state(&g_cdc_ncm_class, false);
+            goto delete;
+        }
+        /*
+         * Whole packets, and never more than the buffer holds. Not USB_ALIGN_UP: the
+         * device chooses the packet size, and it need not be a power of two.
+         */
+        uint32_t xfer_len = (ntb_max + max_pkt - 1) / max_pkt * max_pkt;
+        if (xfer_len > sizeof(g_cdc_ncm_rx_buffer)) {
+            xfer_len = sizeof(g_cdc_ncm_rx_buffer) / max_pkt * max_pkt;
+        }
 
-        if (g_cdc_ncm_rx_length + max_pkt > sizeof(g_cdc_ncm_rx_buffer)) {
+        if (g_cdc_ncm_rx_length + xfer_len > sizeof(g_cdc_ncm_rx_buffer)) {
             USB_LOG_ERR("CDC NCM RX overflow, dropping frame (len=%u)\r\n", g_cdc_ncm_rx_length);
             /* Drain remaining packets of this frame until short packet (end of frame) */
             for (int drain = 0; drain < 128; drain++) {
-                usbh_bulk_urb_fill(&g_cdc_ncm_class.bulkin_urb, g_cdc_ncm_class.hport, g_cdc_ncm_class.bulkin, g_cdc_ncm_rx_buffer, max_pkt, USB_OSAL_WAITING_FOREVER, NULL, NULL);
+                usbh_bulk_urb_fill(&g_cdc_ncm_class.bulkin_urb, g_cdc_ncm_class.hport, g_cdc_ncm_class.bulkin, g_cdc_ncm_rx_buffer, xfer_len, USB_OSAL_WAITING_FOREVER, NULL, NULL);
                 ret = usbh_submit_urb(&g_cdc_ncm_class.bulkin_urb);
                 if (ret < 0) {
                     usbh_cdc_ncm_handle_rx_error(&g_cdc_ncm_class);
                     goto find_class;
                 }
-                if (g_cdc_ncm_class.bulkin_urb.actual_length != max_pkt) {
+                if (g_cdc_ncm_class.bulkin_urb.actual_length != xfer_len) {
                     break; /* Short packet = end of frame */
                 }
             }
@@ -360,7 +415,7 @@ find_class:
             continue;
         }
 
-        usbh_bulk_urb_fill(&g_cdc_ncm_class.bulkin_urb, g_cdc_ncm_class.hport, g_cdc_ncm_class.bulkin, &g_cdc_ncm_rx_buffer[g_cdc_ncm_rx_length], max_pkt, USB_OSAL_WAITING_FOREVER, NULL, NULL);
+        usbh_bulk_urb_fill(&g_cdc_ncm_class.bulkin_urb, g_cdc_ncm_class.hport, g_cdc_ncm_class.bulkin, &g_cdc_ncm_rx_buffer[g_cdc_ncm_rx_length], xfer_len, USB_OSAL_WAITING_FOREVER, NULL, NULL);
         ret = usbh_submit_urb(&g_cdc_ncm_class.bulkin_urb);
         if (ret < 0) {
             usbh_cdc_ncm_handle_rx_error(&g_cdc_ncm_class);
@@ -369,7 +424,8 @@ find_class:
 
         g_cdc_ncm_rx_length += g_cdc_ncm_class.bulkin_urb.actual_length;
 
-        if (g_cdc_ncm_class.bulkin_urb.actual_length != max_pkt) {
+        if (g_cdc_ncm_class.bulkin_urb.actual_length != xfer_len ||
+            g_cdc_ncm_rx_length == g_cdc_ncm_class.ntb_param.dwNtbInMaxSize) {
             USB_LOG_DBG("rxlen:%d\r\n", g_cdc_ncm_rx_length);
 
             struct cdc_ncm_nth16 *nth16 = (struct cdc_ncm_nth16 *)&g_cdc_ncm_rx_buffer[0];
@@ -413,8 +469,14 @@ find_class:
                     USB_LOG_DBG("ndp16_datagram index:%02x, length:%02x\r\n", ndp16_datagram->wDatagramIndex, ndp16_datagram->wDatagramLength);
 
                     p = pbuf_alloc(PBUF_RAW, ndp16_datagram->wDatagramLength, PBUF_POOL);
+                    if (p == NULL) {
+                        /* The pool is full of data that applications have not read yet: use
+                         * the heap, or no frame gets through until they read. */
+                        p = pbuf_alloc(PBUF_RAW, ndp16_datagram->wDatagramLength, PBUF_RAM);
+                    }
                     if (p != NULL) {
-                        usb_memcpy(p->payload, (uint8_t *)&g_cdc_ncm_rx_buffer[ndp16_datagram->wDatagramIndex], ndp16_datagram->wDatagramLength);
+                        /* A frame can span several pool pbufs. */
+                        pbuf_take(p, (uint8_t *)&g_cdc_ncm_rx_buffer[ndp16_datagram->wDatagramIndex], ndp16_datagram->wDatagramLength);
 
                         err = netif->input(p, netif);
                         if (err != ERR_OK) {
@@ -495,6 +557,10 @@ err_t usbh_cdc_ncm_linkoutput(struct netif *netif, struct pbuf *p)
     USB_LOG_DBG("txlen:%d\r\n", nth16->wBlockLength);
 
     usbh_bulk_urb_fill(&g_cdc_ncm_class.bulkout_urb, g_cdc_ncm_class.hport, g_cdc_ncm_class.bulkout, g_cdc_ncm_tx_buffer, nth16->wBlockLength, USB_OSAL_WAITING_FOREVER, NULL, NULL);
+    /* A block that fills its last packet needs a zero-length one, or the device waits for more. */
+    g_cdc_ncm_class.bulkout_urb.transfer_flags =
+        (nth16->wBlockLength % USB_GET_MAXPACKETSIZE(g_cdc_ncm_class.bulkout->wMaxPacketSize)) == 0 ? URB_ZERO_PACKET : 0;
+
     ret = usbh_submit_urb(&g_cdc_ncm_class.bulkout_urb);
     if (ret < 0) {
         usbh_cdc_ncm_set_link_state(&g_cdc_ncm_class, false);

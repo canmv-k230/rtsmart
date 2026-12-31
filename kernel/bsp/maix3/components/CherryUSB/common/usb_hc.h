@@ -55,6 +55,9 @@ struct usbh_urb {
     volatile int use_count;
     volatile int reject;
     void *context;
+#else
+    struct usbh_urb *next; /* for the controller driver: queue of waiting urbs */
+    void *waitsem;         /* for the controller driver: given when a synchronous urb ends */
 #endif
     uint8_t data_toggle;
 #ifdef CHERRY_USB_HC_DRV_DWC2

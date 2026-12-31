@@ -333,6 +333,13 @@ menu "Components Configuration"
 
                         config CHERRY_USB_HC_DRV_ORG
                             bool "Using CherryUSB Driver"
+                            help
+                                Smaller driver for control, bulk and interrupt transfers:
+                                storage, network and Wi-Fi adapters, keyboards and mice,
+                                also full- and low-speed ones behind a high-speed hub.
+                                It has no isochronous transfers, so USB webcams do not
+                                work and "Enable UVC" is not offered. Use the DesignWare
+                                driver for them.
 
                     endchoice
 

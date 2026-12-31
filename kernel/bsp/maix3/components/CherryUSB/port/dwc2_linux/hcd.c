@@ -28,7 +28,7 @@ __WEAK void usb_hc_low_level_deinit(struct usbh_bus *bus)
 
 static void dwc2_kill_all_urbs(struct dwc2_hsotg *hsotg);
 static void dwc2_hcd_cleanup_channels(struct dwc2_hsotg *hsotg);
-static int dwc2_hcd_reclaim_quarantined_channels(struct dwc2_hsotg *hsotg);
+static void dwc2_hcd_reclaim_quarantined_channels(struct dwc2_hsotg *hsotg);
 
 /* Convert Linux-style HCD status values at the CherryUSB API boundary. */
 static int dwc2_cherryusb_status(int status)
@@ -1088,6 +1088,7 @@ static void dwc2_hcd_reinit(struct dwc2_hsotg *hsotg)
         chan = hsotg->hc_ptr_array[i];
         list_add_tail(&chan->hc_list_entry, &hsotg->free_hc_list);
         dwc2_hc_cleanup(hsotg, chan);
+        chan->quarantined = 0;
     }
 
     /* Initialize the DWC core for host mode operation */
@@ -2655,16 +2656,7 @@ int usbh_roothub_control(struct usbh_bus *bus, struct usb_setup_packet *setup,
             dwc2_writel(hsotg, hprt0, HPRT0);
             hsotg->lx_state = DWC2_L0; /* Now back to On state */
 
-            {
-                rt_base_t level = rt_spin_lock_irqsave(&hsotg->lock);
-                int reclaimed = dwc2_hcd_reclaim_quarantined_channels(hsotg);
-
-                rt_spin_unlock_irqrestore(&hsotg->lock, level);
-                if (reclaimed)
-                    dev_err(hsotg->dev,
-                            "root port reset: returned %d stuck host channel(s) to service\n",
-                            reclaimed);
-            }
+            dwc2_hcd_reclaim_quarantined_channels(hsotg);
             break;
 
         case USB_PORT_FEAT_INDICATOR:
@@ -3137,40 +3129,61 @@ static void dwc2_kill_all_urbs(struct dwc2_hsotg *hsotg)
     dwc2_kill_urbs_in_qh_list(hsotg, &hsotg->periodic_sched_queued);
 }
 
+#define DWC2_RECLAIM_TIMEOUT_MS 10
+
 /*
- * Return channels taken out of service by dwc2_quarantine_channel() once they
- * have really stopped. Called on a root port reset: the hub code releases
- * every device behind the port first, so no QH can still refer to them.
+ * Return channels taken out of service by dwc2_quarantine_channel() or
+ * dwc2_hcd_cleanup_channels() once they have really stopped. Called at the end
+ * of a root port reset: the hub code releases every device behind the port
+ * first, so no QH can still refer to them.
  *
- * Must be called with hsotg->lock held.
+ * A channel that was active when the port got disabled stops only once the port
+ * runs again, within 1 ms after the reset, so wait for it.
+ *
+ * Must be called without hsotg->lock.
  */
-static int dwc2_hcd_reclaim_quarantined_channels(struct dwc2_hsotg *hsotg)
+static void dwc2_hcd_reclaim_quarantined_channels(struct dwc2_hsotg *hsotg)
 {
-    int reclaimed = 0;
+    int active = 0;
+    int ms;
     int i;
 
-    for (i = 0; i < hsotg->params.host_channels; i++) {
-        struct dwc2_host_chan *chan = hsotg->hc_ptr_array[i];
-        u32 hcchar;
+    for (ms = 0; ms <= DWC2_RECLAIM_TIMEOUT_MS; ms++) {
+        rt_base_t level;
 
-        if (!chan || !chan->quarantined)
-            continue;
+        if (ms)
+            msleep(1);
 
-        hcchar = dwc2_readl(hsotg, HCCHAR(i));
-        if (hcchar & HCCHAR_CHENA) {
-            dwc2_writel(hsotg, hcchar | HCCHAR_CHENA | HCCHAR_CHDIS,
-                        HCCHAR(i));
-            if (dwc2_readl(hsotg, HCCHAR(i)) & HCCHAR_CHENA)
+        active = 0;
+        level = rt_spin_lock_irqsave(&hsotg->lock);
+        for (i = 0; i < hsotg->params.host_channels; i++) {
+            struct dwc2_host_chan *chan = hsotg->hc_ptr_array[i];
+            u32 hcchar;
+
+            if (!chan || !chan->quarantined)
                 continue;
-        }
 
-        chan->quarantined = 0;
-        chan->qh = NULL;
-        dwc2_hc_return_to_free_list(hsotg, chan);
-        reclaimed++;
+            hcchar = dwc2_readl(hsotg, HCCHAR(i));
+            if (hcchar & HCCHAR_CHENA) {
+                if (!(hcchar & HCCHAR_CHDIS))
+                    dwc2_writel(hsotg, hcchar | HCCHAR_CHDIS, HCCHAR(i));
+                active++;
+                continue;
+            }
+
+            chan->quarantined = 0;
+            chan->qh = NULL;
+            dwc2_hc_return_to_free_list(hsotg, chan);
+        }
+        rt_spin_unlock_irqrestore(&hsotg->lock, level);
+
+        if (!active)
+            return;
     }
 
-    return reclaimed;
+    dev_err(hsotg->dev,
+            "root port reset: %d host channel(s) still stuck, out of service until the next one\n",
+            active);
 }
 
 bool usbh_dwc2_split_supported(struct usbh_bus *bus)
@@ -3185,6 +3198,8 @@ static void dwc2_hcd_cleanup_channels(struct dwc2_hsotg *hsotg)
 {
     int num_channels = hsotg->params.host_channels;
     struct dwc2_host_chan *channel;
+    int active = 0;
+    int active_non_periodic = 0;
     u32 hcchar;
     int i;
 
@@ -3212,24 +3227,47 @@ static void dwc2_hcd_cleanup_channels(struct dwc2_hsotg *hsotg)
             /* Halt the channel */
             hcchar |= HCCHAR_CHDIS;
             dwc2_writel(hsotg, hcchar, HCCHAR(i));
+            hcchar = dwc2_readl(hsotg, HCCHAR(i));
         }
 
         dwc2_hc_cleanup(hsotg, channel);
-        channel->quarantined = 0;
-        list_add_tail(&channel->hc_list_entry, &hsotg->free_hc_list);
         /*
          * Added for Descriptor DMA to prevent channel double cleanup in
          * release_channel_ddma(), which is called from ep_disable when
-         * device disconnects
+         * device disconnects. The QH must forget the channel as well: it can be
+         * freed after the channel has got a new owner, and would then remove
+         * that owner from the frame list. (With buffer DMA channel->qh may be
+         * stale, see dwc2_quarantine_channel().)
          */
+        if (hsotg->params.dma_desc_enable && channel->qh &&
+            channel->qh->channel == channel)
+            dwc2_hcd_qh_detach_channel_ddma(hsotg, channel->qh);
         channel->qh = NULL;
+
+        /*
+         * On a dead port the halt can stay pending until the port runs again.
+         * Until then nothing else may use the channel: leave it to
+         * dwc2_hcd_reclaim_quarantined_channels(). Flushing the FIFOs does not
+         * help: it drops the pending halt, and the channel never stops.
+         */
+        if (hcchar & HCCHAR_CHENA) {
+            channel->quarantined = 1;
+            active++;
+            if (channel->ep_type == USB_ENDPOINT_XFER_CONTROL ||
+                channel->ep_type == USB_ENDPOINT_XFER_BULK)
+                active_non_periodic++;
+            continue;
+        }
+
+        channel->quarantined = 0;
+        list_add_tail(&channel->hc_list_entry, &hsotg->free_hc_list);
     }
-    /* All channels have been freed, mark them available */
+    /* All other channels have been freed, mark them available */
     if (hsotg->params.uframe_sched) {
         hsotg->available_host_channels =
-            hsotg->params.host_channels;
+            hsotg->params.host_channels - active;
     } else {
-        hsotg->non_periodic_channels = 0;
+        hsotg->non_periodic_channels = active_non_periodic;
         hsotg->periodic_channels = 0;
     }
 }
@@ -3494,8 +3532,9 @@ static int dwc2_hcd_urb_enqueue(struct dwc2_hsotg *hsotg,
     int retval;
     int dev_speed;
 
-    if (!hsotg->flags.b.port_connect_status) {
-        /* No longer connected */
+    if (!hsotg->flags.b.port_connect_status ||
+        !(dwc2_readl(hsotg, HPRT0) & HPRT0_ENA)) {
+        /* No longer connected, or the port was disabled */
         dev_err(hsotg->dev, "Not connected\n");
         return -ENODEV;
     }
@@ -3644,7 +3683,8 @@ int usbh_submit_urb(struct usbh_urb *urb)
 
     hsotg = dwc2_hcd_to_hsotg(&urb->hport->bus->hcd);
     hprt0 = dwc2_readl(hsotg, HPRT0);
-    if ((!(hprt0 & HPRT0_CONNSTS)) || !urb->hport->connected ||
+    /* A channel started on a disabled port can never halt. */
+    if (!(hprt0 & HPRT0_CONNSTS) || !(hprt0 & HPRT0_ENA) || !urb->hport->connected ||
         urb->hport->connection_lost) {
         ret = -USB_ERR_NOTCONN;
         goto out_2;
@@ -4227,9 +4267,9 @@ static bool dwc2_wait_channel_cleaned(struct dwc2_hsotg *hsotg,
  * The channel ignored the disable request. Take it out of service: mask its
  * interrupts, detach it from its QH and keep it off the free list, so the
  * stack keeps running on the remaining channels. The next root port reset
- * (dwc2_hcd_reclaim_quarantined_channels()) or disconnect returns it. The
- * caller's buffer can then be released; a channel this stuck is not moving
- * data.
+ * (dwc2_hcd_reclaim_quarantined_channels()) returns it, or a disconnect if it
+ * has stopped by then. The caller's buffer can then be released; a channel this
+ * stuck is not moving data.
  *
  * Must be called with hsotg->lock held.
  */
@@ -5782,7 +5822,13 @@ static void dwc2_process_periodic_channels(struct dwc2_hsotg *hsotg)
         }
 
         qh = list_entry(qh_ptr, struct dwc2_qh, qh_list_entry);
-        if (!qh->channel) {
+        /*
+         * Buffer DMA: when the port is lost, dwc2_hcd_cleanup_channels() takes
+         * the channel away, but this QH keeps its pointer until the hub thread
+         * releases the device. The channel may be quarantined or belong to
+         * another QH by now, so it must not be started from here.
+         */
+        if (!qh->channel || qh->channel->qh != qh) {
             qh_ptr = qh_ptr->next;
             continue;
         }
@@ -5921,7 +5967,8 @@ static void dwc2_process_non_periodic_channels(struct dwc2_hsotg *hsotg)
 
         qh = list_entry(hsotg->non_periodic_qh_ptr, struct dwc2_qh,
                         qh_list_entry);
-        if (!qh->channel)
+        /* See dwc2_process_periodic_channels() */
+        if (!qh->channel || qh->channel->qh != qh)
             goto next;
 
         /* Make sure EP's TT buffer is clean before queueing qtds */

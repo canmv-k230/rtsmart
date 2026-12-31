@@ -952,21 +952,23 @@ static void dwc2_release_channel_ddma(struct dwc2_hsotg *hsotg,
 {
     struct dwc2_host_chan *chan = qh->channel;
 
-    if (dwc2_qh_is_non_per(qh) && !hsotg->params.uframe_sched)
-        hsotg->non_periodic_channels--;
-    else
-        hsotg->available_host_channels++;
-
     /*
      * The condition is added to prevent double cleanup try in case of
-     * device disconnect. See channel cleanup in dwc2_hcd_disconnect().
+     * device disconnect. See channel cleanup in dwc2_hcd_disconnect(), which
+     * counts the channel as well. A channel that belongs to another QH by now
+     * must not be touched.
      */
-    if (chan->qh) {
+    if (chan->qh == qh) {
         if (!list_empty(&chan->hc_list_entry))
             list_del(&chan->hc_list_entry);
         dwc2_hc_cleanup(hsotg, chan);
         list_add_tail(&chan->hc_list_entry, &hsotg->free_hc_list);
         chan->qh = NULL;
+
+        if (dwc2_qh_is_non_per(qh) && !hsotg->params.uframe_sched)
+            hsotg->non_periodic_channels--;
+        else
+            hsotg->available_host_channels++;
     }
 
     dwc2_hcd_qh_detach_channel_ddma(hsotg, qh);

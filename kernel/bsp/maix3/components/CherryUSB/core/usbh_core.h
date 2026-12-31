@@ -184,6 +184,8 @@ struct usbh_hubport {
     int ttport;
     struct usb_host_endpoint hep_in[16];
     struct usb_host_endpoint hep_out[16];
+#else
+    uint16_t ep_toggle[2]; /* [0] OUT, [1] IN; bit n set: endpoint n goes on with DATA1 */
 #endif
 #ifdef CONFIG_USBHOST_XHCI
     uint32_t protocol; /* port protocol, for xhci, some ports are USB2.0, others are USB3.0 */
@@ -250,6 +252,7 @@ struct usbh_bus {
     struct usbh_devaddr_map devgen;
     usb_osal_thread_t hub_thread;
     usb_osal_mq_t hub_mq;
+    volatile uint32_t hub_events; /* hubs in hub_mq, see usbh_hub_queue_event() */
     usb_slist_t hub_list;
 #ifdef CHERRY_USB_HC_DRV_DWC2
     int bandwidth_allocated;	/* on this bus: how much of the time

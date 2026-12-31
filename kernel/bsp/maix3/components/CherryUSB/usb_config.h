@@ -135,7 +135,8 @@
 #define CONFIG_USBHOST_MAX_RHPORTS          1
 /* Allow a peripheral hub downstream of the board's first external hub. */
 #define CONFIG_USBHOST_MAX_EXTHUBS          2
-#define CONFIG_USBHOST_MAX_EHPORTS          4
+/* Hubs with more ports are refused. 7 is the most the hub driver supports. */
+#define CONFIG_USBHOST_MAX_EHPORTS          7
 #define CONFIG_USBHOST_MAX_INTERFACES       8
 #define CONFIG_USBHOST_MAX_INTF_ALTSETTINGS 16
 #define CONFIG_USBHOST_MAX_ENDPOINTS        16

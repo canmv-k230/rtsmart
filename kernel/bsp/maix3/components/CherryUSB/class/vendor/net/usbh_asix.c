@@ -698,8 +698,14 @@ find_class:
             USB_LOG_DBG("rxlen:%d\r\n", g_asix_rx_length);
 
             p = pbuf_alloc(PBUF_RAW, len, PBUF_POOL);
+            if (p == NULL) {
+                /* The pool is full of data that applications have not read yet: use
+                 * the heap, or no frame gets through until they read. */
+                p = pbuf_alloc(PBUF_RAW, len, PBUF_RAM);
+            }
             if (p != NULL) {
-                usb_memcpy(p->payload, (uint8_t *)&g_asix_rx_buffer[4], len);
+                /* A frame can span several pool pbufs. */
+                pbuf_take(p, (uint8_t *)&g_asix_rx_buffer[4], len);
                 g_asix_rx_length = 0;
 
                 err = netif->input(p, netif);

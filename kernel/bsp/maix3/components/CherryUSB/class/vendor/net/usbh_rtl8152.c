@@ -207,9 +207,8 @@ static void usbh_rtl8152_kill_tx_urbs(struct usbh_rtl8152 *rtl8152_class)
     for (i = 0; i < RTL8152_MAX_TX; i++) {
         if (g_rtl8152_tx_context[i].busy) {
             usbh_kill_urb(&rtl8152_class->bulkout_urb[i]);
-            /* Both controllers cancel synchronously, but the original DWC2
-             * driver does not call complete on cancellation. Return its TX
-             * credit here; the Linux DWC2 callback already returned its own.
+            /* Cancellation is synchronous. Its callback has returned the TX
+             * credit, unless the URB was never submitted: do it here then.
              * The caller holds the TX mutex, preventing reuse during cancel. */
             usbh_rtl8152_release_tx(&g_rtl8152_tx_context[i]);
         }
@@ -3215,6 +3214,15 @@ find_class:
 
             if (!(rx_desc->opts1 & RD_CRC)) {
                 p = pbuf_alloc(PBUF_RAW, frame_length, PBUF_POOL);
+                if (p == NULL) {
+                    /*
+                     * Data that applications have not read yet can fill the
+                     * pool: a few connections with full receive windows are
+                     * enough. Use the heap then, as Wi-Fi does, or no frame
+                     * gets through until they read. lwIP limits the amount.
+                     */
+                    p = pbuf_alloc(PBUF_RAW, frame_length, PBUF_RAM);
+                }
                 if (p != NULL) {
                     err = pbuf_take(
                         p,

@@ -250,7 +250,12 @@ config RT_USING_LWIP
 
         config RT_TCP_RECVMBOX_SIZE
             int "the number of tcp recv mbox num"
-            default 32
+            default 64
+            help
+                Received packets a TCP connection can hold until the
+                application reads them. Keep this above RT_LWIP_TCP_WND / 1460
+                (44 by default): the sender may send that many, and packets
+                that do not fit are dropped and have to be sent again.
         endif
 
         config RT_LWIP_TCPTHREAD_PRIORITY

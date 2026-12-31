@@ -292,6 +292,25 @@ static void dwc2_hprt0_enable(struct dwc2_hsotg *hsotg, u32 hprt0,
 }
 
 /*
+ * The core disabled the root port of a device that is still connected: babble
+ * past the end of the frame, or another port error. Until the port is reset no
+ * transfer moves and no channel can halt, so give everything back as for a
+ * disconnect. The hub thread sees the enable change, resets the port and
+ * enumerates again. It must not see a connection change: there was none, unless
+ * one was already pending.
+ *
+ * Must be called with hsotg->lock held.
+ */
+static void dwc2_port_disabled(struct dwc2_hsotg *hsotg)
+{
+    u32 connect_change = hsotg->flags.b.port_connect_status_change;
+
+    dwc2_hcd_disconnect(hsotg, false);
+    if (hsotg->flags.b.port_connect_status)
+        hsotg->flags.b.port_connect_status_change = connect_change;
+}
+
+/*
  * There are multiple conditions that can cause a port interrupt. This function
  * determines which interrupt conditions have occurred and handles them
  * appropriately.
@@ -365,6 +384,9 @@ static void dwc2_port_intr(struct dwc2_hsotg *hsotg)
                 hcfg &= ~HCFG_DESCDMA;
                 dwc2_writel(hsotg, hcfg, HCFG);
             }
+            /* A port reset disables the port as well: leave that one alone. */
+            if ((hprt0 & (HPRT0_CONNSTS | HPRT0_RST)) == HPRT0_CONNSTS)
+                dwc2_port_disabled(hsotg);
         }
     }
 
@@ -1535,11 +1557,13 @@ static void _dwc2_hcd_clear_tt_buffer_complete(struct usb_hcd *hcd, struct usb_h
     struct dwc2_qh *qh;
     rt_base_t level;
 
-    qh = ep->hcpriv;
-    if (!qh)
-        return;
-
+    /* The hub thread can free the QH meanwhile, so read it with the lock held. */
     level = rt_spin_lock_irqsave(&hsotg->lock);
+    qh = ep->hcpriv;
+    if (!qh) {
+        rt_spin_unlock_irqrestore(&hsotg->lock, level);
+        return;
+    }
     qh->tt_buffer_dirty = 0;
 
     if (hsotg->flags.b.port_connect_status)
