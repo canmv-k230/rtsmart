@@ -26,8 +26,8 @@
 #include <rtdevice.h>
 #include <rtthread.h>
 
+#include <lwp.h>
 #include <lwp_pid.h>
-
 #include <lwp_user_mm.h>
 
 #include "drv_wdt.h"
@@ -53,9 +53,10 @@
 #define KD_WDT_FEED_THREAD_STACK_SIZE (1024 * 3)
 #define KD_WDT_FEED_THREAD_PRIORITY   (25)
 #define KD_WDT_FEED_THREAD_TIMESLICE  (200)
-#define KD_WDT_FEED_IDLE_MS           (30)
+#define KD_WDT_FEED_PERIOD_MS         (500) /* shorter than the shortest timeout, 1 s: 0 is refused */
 
 #define KD_WDT_DEFAULT_TIMEOUT_SEC (20)
+#define KD_WDT_OWNER_ABANDONED     ((pid_t)-1)
 
 #define KD_WDT_MIN_CLOCK_DIV (1)
 #define KD_WDT_MAX_CLOCK_DIV (64)
@@ -64,16 +65,6 @@
 #define KD_WDT_FIX_TOP(_idx) (1U << (16 + (_idx)))
 #define KD_WDT_RMOD_RESET    (1)
 #define KD_WDT_RMOD_IRQ      (2)
-
-#define KD_DEVICE_CTRL_WDT_START       _IOW('W', 1, int) /* start watchdog */
-#define KD_DEVICE_CTRL_WDT_KEEPALIVE   _IOW('W', 2, int) /* refresh watchdog */
-#define KD_DEVICE_CTRL_WDT_SET_TIMEOUT _IOW('W', 3, int) /* set timeout(in seconds) */
-#define KD_DEVICE_CTRL_WDT_GET_TIMEOUT _IOW('W', 4, int) /* get timeout(in seconds) */
-
-#if KD_WDT_ENABLE_PRETIMEOUT
-#define KD_DEVICE_CTRL_WDT_GET_TIMELEFT   _IOW('W', 5, int) /* future: get the left time before reboot */
-#define KD_DEVICE_CTRL_WDT_SET_PRETIMEOUT _IOW('W', 6, int) /* future: set pretimeout(in seconds) */
-#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define KD_WDT_UNUSED __attribute__((unused))
@@ -97,12 +88,15 @@ static const rt_uint32_t kd_wdt_fix_tops[KD_WDT_NUM_TOPS] = {
 struct kd_wdt_state {
     rt_thread_t feeder_thread;
     pid_t       owner_pid;
+    rt_uint64_t owner_seq; /* the pid may be used again once the owner has exited, and stays after execve() */
+    rt_bool_t   auto_handoff;
 #if KD_WDT_ENABLE_PRETIMEOUT
     struct rt_work pretimeout_work;
 
-    pid_t pending_pretimeout_pid;
-    pid_t pretimeout_pid;
-    char  reset_mode;
+    pid_t     pending_pretimeout_pid;
+    pid_t     pretimeout_pid;
+    rt_bool_t pretimeout_fired; /* the next expiry is a reset */
+    char      reset_mode;
 #endif
     rt_uint64_t timeout_sec;
     rt_bool_t   running;
@@ -151,15 +145,14 @@ static const struct kd_wdt_config kd_wdt_config = {
 static struct kd_wdt_inst kd_wdt_dev = {
     .config = &kd_wdt_config,
     .state = {
-        .timeout_sec = KD_WDT_DEFAULT_TIMEOUT_SEC,
+        .timeout_sec  = KD_WDT_DEFAULT_TIMEOUT_SEC,
+        .auto_handoff = RT_TRUE,
 #if KD_WDT_ENABLE_PRETIMEOUT
         .reset_mode = KD_WDT_RMOD_RESET,
 #endif
     },
 };
 
-static rt_err_t                     kd_wdt_feed_inst(struct kd_wdt_inst* inst);
-static rt_err_t                     kd_wdt_release(struct kd_wdt_inst* inst);
 static rt_err_t                     kd_wdt_timeouts_init(struct kd_wdt_inst* inst);
 static rt_uint32_t                  kd_wdt_select_timeout_top(struct kd_wdt_inst* inst, rt_uint64_t timeout);
 static const struct kd_wdt_timeout* kd_wdt_find_timeout(struct kd_wdt_inst* inst, rt_uint32_t top_val);
@@ -271,9 +264,25 @@ static void kd_wdt_runtime_reset_locked(struct kd_wdt_inst* inst)
 {
     inst->state.owner_pid = 0;
 #if KD_WDT_ENABLE_PRETIMEOUT
-    inst->state.pretimeout_pid = 0;
-    inst->state.reset_mode     = KD_WDT_RMOD_RESET;
+    inst->state.pretimeout_pid         = 0;
+    inst->state.pending_pretimeout_pid = 0;
+    inst->state.pretimeout_fired       = RT_FALSE;
+    inst->state.reset_mode             = KD_WDT_RMOD_RESET;
 #endif
+}
+
+static void kd_wdt_restart_locked(struct kd_wdt_inst* inst)
+{
+#if KD_WDT_ENABLE_PRETIMEOUT
+    /* The owner feeds in time after a pretimeout: arm that again. */
+    if (inst->state.pretimeout_fired) {
+        inst->state.pretimeout_fired = RT_FALSE;
+        wdt_hw_set_response_mode(inst->state.reset_mode == KD_WDT_RMOD_IRQ);
+    }
+#else
+    (void)inst;
+#endif
+    wdt_hw_restart();
 }
 
 static void kd_wdt_apply_timeout_locked(struct kd_wdt_inst* inst, rt_uint32_t top_val)
@@ -282,7 +291,7 @@ static void kd_wdt_apply_timeout_locked(struct kd_wdt_inst* inst, rt_uint32_t to
 
     /* TRM: a new TOP only takes effect after the next restart. */
     if (inst->state.running) {
-        wdt_hw_restart();
+        kd_wdt_restart_locked(inst);
     }
 }
 
@@ -312,9 +321,73 @@ static void kd_wdt_switch_to_kernel_locked(struct kd_wdt_inst* inst)
     }
 }
 
-static void kd_wdt_claim_user_locked(struct kd_wdt_inst* inst, pid_t pid)
+/* The owner gives up the watchdog, has exited, or the last descriptor is closed. */
+static void kd_wdt_drop_owner_locked(struct kd_wdt_inst* inst)
 {
-    inst->state.owner_pid = pid;
+    if (inst->state.auto_handoff) {
+        kd_wdt_switch_to_kernel_locked(inst);
+        return;
+    }
+
+    /* Keep the remaining countdown intact and prevent any process from claiming
+     * the watchdog. */
+    inst->state.owner_pid = KD_WDT_OWNER_ABANDONED;
+#if KD_WDT_ENABLE_PRETIMEOUT
+    inst->state.pretimeout_pid         = 0;
+    inst->state.pending_pretimeout_pid = 0;
+#endif
+}
+
+static rt_bool_t kd_wdt_is_owner_locked(struct kd_wdt_inst* inst, struct rt_lwp* lwp)
+{
+    return lwp != RT_NULL && inst->state.owner_pid == lwp->pid && inst->state.owner_seq == lwp->start_seq;
+}
+
+static rt_bool_t kd_wdt_owner_alive_locked(struct kd_wdt_inst* inst)
+{
+    struct rt_lwp* lwp;
+    rt_bool_t      alive;
+    rt_base_t      level;
+
+    /* The object may be freed once interrupts are enabled again. A process that
+     * its parent has not waited for keeps the pid, but has finished. */
+    level = rt_hw_interrupt_disable();
+    lwp   = lwp_from_pid(inst->state.owner_pid);
+    alive = kd_wdt_is_owner_locked(inst, lwp) && !lwp->finish;
+    rt_hw_interrupt_enable(level);
+
+    return alive;
+}
+
+/* An owner that exits while a child or another process has the device open does
+ * not cause a close here. */
+static void kd_wdt_check_owner_locked(struct kd_wdt_inst* inst)
+{
+    if (inst->state.owner_pid > 0 && !kd_wdt_owner_alive_locked(inst)) {
+        kd_wdt_drop_owner_locked(inst);
+    }
+}
+
+/* Checks that the caller may control the watchdog, and makes a process the
+ * owner if there is none. The caller acts on it before it drops the lock:
+ * another thread of the owner may release the watchdog at any time. */
+static rt_err_t kd_wdt_claim_locked(struct kd_wdt_inst* inst)
+{
+    struct rt_lwp* lwp = lwp_self();
+
+    if (lwp == RT_NULL) {
+        return inst->state.auto_handoff ? RT_EOK : -EBUSY;
+    }
+    if (kd_wdt_is_owner_locked(inst, lwp)) {
+        return RT_EOK;
+    }
+    kd_wdt_check_owner_locked(inst);
+    if (inst->state.owner_pid != 0) {
+        return -EBUSY;
+    }
+
+    inst->state.owner_pid = lwp->pid;
+    inst->state.owner_seq = lwp->start_seq;
 #if KD_WDT_ENABLE_PRETIMEOUT
     inst->state.pretimeout_pid = 0;
     inst->state.reset_mode     = KD_WDT_RMOD_RESET;
@@ -322,26 +395,41 @@ static void kd_wdt_claim_user_locked(struct kd_wdt_inst* inst, pid_t pid)
     wdt_hw_set_response_mode(RT_FALSE);
 
     if (inst->state.running) {
-        wdt_hw_restart();
+        kd_wdt_restart_locked(inst);
     }
+
+    return RT_EOK;
 }
 
-static rt_err_t kd_wdt_claim_user(struct kd_wdt_inst* inst)
+static rt_err_t kd_wdt_release(struct kd_wdt_inst* inst)
 {
-    pid_t     pid = lwp_getpid();
+    rt_err_t  ret = -EBUSY;
     rt_base_t level;
 
-    if (pid == 0) {
-        return RT_EOK;
+    level = kd_wdt_runtime_lock(inst);
+    if (kd_wdt_is_owner_locked(inst, lwp_self())) {
+        kd_wdt_drop_owner_locked(inst);
+        ret = RT_EOK;
+    }
+    kd_wdt_runtime_unlock(inst, level);
+
+    return ret;
+}
+
+static rt_err_t kd_wdt_set_auto_handoff(struct kd_wdt_inst* inst, int enable)
+{
+    rt_base_t level;
+
+    if (enable != 0 && enable != 1) {
+        return -EINVAL;
     }
 
     level = kd_wdt_runtime_lock(inst);
-    if (inst->state.owner_pid == 0) {
-        kd_wdt_claim_user_locked(inst, pid);
-    } else if (inst->state.owner_pid != pid) {
+    if (!kd_wdt_is_owner_locked(inst, lwp_self())) {
         kd_wdt_runtime_unlock(inst, level);
-        return -RT_EBUSY;
+        return -EBUSY;
     }
+    inst->state.auto_handoff = enable;
     kd_wdt_runtime_unlock(inst, level);
 
     return RT_EOK;
@@ -444,27 +532,16 @@ static void kd_wdt_feeder_entry(void* parameter)
     struct kd_wdt_state* state = &inst->state;
 
     while (1) {
-        rt_uint64_t delay_ms    = KD_WDT_FEED_IDLE_MS;
-        rt_bool_t   should_feed = RT_FALSE;
-        rt_base_t   level;
+        rt_base_t level;
 
         level = kd_wdt_runtime_lock(inst);
+        kd_wdt_check_owner_locked(inst);
         if (state->running && state->owner_pid == 0) {
-            should_feed = RT_TRUE;
-            delay_ms    = (state->timeout_sec * 1000ULL) / 2;
-            if (delay_ms < KD_WDT_FEED_IDLE_MS) {
-                delay_ms = KD_WDT_FEED_IDLE_MS;
-            }
+            kd_wdt_restart_locked(inst);
         }
         kd_wdt_runtime_unlock(inst, level);
 
-        if (should_feed) {
-            kd_wdt_feed_inst(inst);
-
-            LOG_D("Watchdog fed by kernel thread, timeout is %u seconds\n", state->timeout_sec);
-        }
-
-        rt_thread_mdelay((rt_int32_t)delay_ms);
+        rt_thread_mdelay(KD_WDT_FEED_PERIOD_MS);
     }
 }
 
@@ -496,13 +573,6 @@ static rt_err_t kd_wdt_runtime_init(struct kd_wdt_inst* inst)
 }
 
 /* Active watchdog operations. */
-static rt_err_t kd_wdt_feed_inst(struct kd_wdt_inst* inst)
-{
-    wdt_hw_restart();
-
-    return RT_EOK;
-}
-
 rt_err_t kd_wdt_feed(void)
 {
     struct kd_wdt_inst* inst = &kd_wdt_dev;
@@ -513,41 +583,61 @@ rt_err_t kd_wdt_feed(void)
     }
 
     level = kd_wdt_runtime_lock(inst);
-    kd_wdt_feed_inst(inst);
+    if (!inst->state.auto_handoff) {
+        kd_wdt_runtime_unlock(inst, level);
+        return -RT_EBUSY;
+    }
+    kd_wdt_restart_locked(inst);
     kd_wdt_runtime_unlock(inst, level);
 
     return RT_EOK;
 }
 
-static rt_err_t kd_wdt_enable(struct kd_wdt_inst* inst)
+static rt_err_t kd_wdt_start(struct kd_wdt_inst* inst)
 {
     rt_base_t level;
+    rt_err_t  ret;
 
     level = kd_wdt_runtime_lock(inst);
-    wdt_hw_enable();
-    inst->state.running = RT_TRUE;
+    ret   = kd_wdt_claim_locked(inst);
+    if (ret == RT_EOK) {
+        kd_wdt_restart_locked(inst);
+        wdt_hw_enable();
+        inst->state.running = RT_TRUE;
+    }
     kd_wdt_runtime_unlock(inst, level);
 
-    return RT_EOK;
+    return ret;
 }
 
-static rt_err_t kd_wdt_set_timeout(struct kd_wdt_inst* inst, rt_uint64_t timeout)
+static rt_err_t kd_wdt_keepalive(struct kd_wdt_inst* inst)
+{
+    rt_base_t level;
+    rt_err_t  ret;
+
+    level = kd_wdt_runtime_lock(inst);
+    ret   = kd_wdt_claim_locked(inst);
+    if (ret == RT_EOK) {
+        kd_wdt_restart_locked(inst);
+    }
+    kd_wdt_runtime_unlock(inst, level);
+
+    return ret;
+}
+
+static rt_err_t kd_wdt_set_timeout_locked(struct kd_wdt_inst* inst, rt_uint64_t timeout)
 {
     const struct kd_wdt_timeout* wdt_timeout;
     struct kd_wdt_timeout_choice choice;
-    rt_base_t                    level;
     rt_err_t                     ret;
 
-    level  = kd_wdt_runtime_lock(inst);
     choice = kd_wdt_choose_timeout(inst, timeout);
     if (choice.div == 0) {
-        kd_wdt_runtime_unlock(inst, level);
         return -RT_ERROR;
     }
 
     ret = kd_wdt_set_clock_div(inst, choice.div);
     if (ret != RT_EOK) {
-        kd_wdt_runtime_unlock(inst, level);
         return ret;
     }
 
@@ -558,9 +648,28 @@ static rt_err_t kd_wdt_set_timeout(struct kd_wdt_inst* inst, rt_uint64_t timeout
     } else {
         inst->state.timeout_sec = timeout;
     }
-    kd_wdt_runtime_unlock(inst, level);
 
     return RT_EOK;
+}
+
+static rt_err_t kd_wdt_set_timeout(struct kd_wdt_inst* inst, rt_uint64_t timeout)
+{
+    rt_base_t level;
+    rt_err_t  ret;
+
+    /* It would select the shortest period, under 3 ms, and reset the board. */
+    if (timeout == 0) {
+        return -EINVAL;
+    }
+
+    level = kd_wdt_runtime_lock(inst);
+    ret   = kd_wdt_claim_locked(inst);
+    if (ret == RT_EOK) {
+        ret = kd_wdt_set_timeout_locked(inst, timeout);
+    }
+    kd_wdt_runtime_unlock(inst, level);
+
+    return ret;
 }
 
 static rt_err_t kd_wdt_get_timeout(struct kd_wdt_inst* inst, void* timeout)
@@ -576,7 +685,7 @@ static rt_err_t kd_wdt_get_timeout(struct kd_wdt_inst* inst, void* timeout)
     kd_wdt_runtime_unlock(inst, level);
 
     if (wdt_timeout == RT_NULL) {
-        return -RT_EINVAL;
+        return -EINVAL;
     }
 
     *((rt_uint64_t*)timeout) = wdt_timeout->sec * factor;
@@ -588,18 +697,22 @@ static rt_err_t kd_wdt_get_timeout(struct kd_wdt_inst* inst, void* timeout)
 #if KD_WDT_ENABLE_PRETIMEOUT
 static rt_err_t KD_WDT_UNUSED kd_wdt_set_pretimeout(struct kd_wdt_inst* inst, rt_uint64_t timeout)
 {
-    pid_t       pid = lwp_getpid();
-    rt_uint64_t current_timeout;
-    rt_base_t   level;
+    rt_base_t level;
+    rt_err_t  ret;
 
     level = kd_wdt_runtime_lock(inst);
+    ret   = kd_wdt_claim_locked(inst);
+    if (ret != RT_EOK) {
+        kd_wdt_runtime_unlock(inst, level);
+        return ret;
+    }
     if (timeout) {
-        if (pid == 0 && inst->state.owner_pid == 0) {
+        if (inst->state.owner_pid == 0) {
             kd_wdt_runtime_unlock(inst, level);
-            return -RT_EINVAL;
+            return -EINVAL;
         }
 
-        inst->state.pretimeout_pid = inst->state.owner_pid ? inst->state.owner_pid : pid;
+        inst->state.pretimeout_pid = inst->state.owner_pid;
         inst->state.reset_mode     = KD_WDT_RMOD_IRQ;
         wdt_hw_set_response_mode(RT_TRUE);
     } else {
@@ -607,10 +720,10 @@ static rt_err_t KD_WDT_UNUSED kd_wdt_set_pretimeout(struct kd_wdt_inst* inst, rt
         inst->state.reset_mode     = KD_WDT_RMOD_RESET;
         wdt_hw_set_response_mode(RT_FALSE);
     }
-    current_timeout = inst->state.timeout_sec;
+    ret = kd_wdt_set_timeout_locked(inst, inst->state.timeout_sec);
     kd_wdt_runtime_unlock(inst, level);
 
-    return kd_wdt_set_timeout(inst, current_timeout);
+    return ret;
 }
 
 static rt_err_t KD_WDT_UNUSED kd_wdt_get_timeleft(struct kd_wdt_inst* inst, void* timeout)
@@ -618,7 +731,7 @@ static rt_err_t KD_WDT_UNUSED kd_wdt_get_timeleft(struct kd_wdt_inst* inst, void
     rt_uint32_t wdt_clk;
     rt_uint64_t counter_sec;
     rt_uint64_t current_period_sec;
-    rt_bool_t   irq_pending;
+    rt_bool_t   reset_next;
     char        reset_mode;
     rt_base_t   level;
 
@@ -632,10 +745,10 @@ static rt_err_t KD_WDT_UNUSED kd_wdt_get_timeleft(struct kd_wdt_inst* inst, void
     level              = kd_wdt_runtime_lock(inst);
     reset_mode         = inst->state.reset_mode;
     current_period_sec = inst->state.timeout_sec / reset_mode;
-    irq_pending        = wdt_hw_irq_pending();
+    reset_next         = inst->state.pretimeout_fired || wdt_hw_irq_pending();
     kd_wdt_runtime_unlock(inst, level);
 
-    if (!irq_pending && reset_mode == KD_WDT_RMOD_IRQ) {
+    if (!reset_next && reset_mode == KD_WDT_RMOD_IRQ) {
         counter_sec += current_period_sec;
     }
 
@@ -682,25 +795,33 @@ static rt_err_t kd_wdt_init(struct kd_wdt_inst* inst)
     return RT_EOK;
 }
 
-static rt_err_t kd_wdt_release(struct kd_wdt_inst* inst)
+/* Called when the last descriptor is closed, but also for a sys_device_close()
+ * by any process while the owner has the device open. */
+static rt_err_t kd_wdt_dev_close(rt_device_t dev)
 {
-    pid_t     pid = lwp_getpid();
-    rt_base_t level;
+    struct kd_wdt_inst* inst = kd_wdt_from_device(dev);
+    struct rt_lwp*      lwp  = lwp_self();
+    rt_base_t           level;
 
     level = kd_wdt_runtime_lock(inst);
-    if (pid == 0 || inst->state.owner_pid == pid) {
-        kd_wdt_switch_to_kernel_locked(inst);
+    /* Without a process, this is the cleanup of one that exits, and nobody has a
+     * descriptor any more. That may not be the owner, which must not lose the
+     * watchdog if it opted out: the feeder thread finds out if it has exited. */
+    if (kd_wdt_is_owner_locked(inst, lwp) || (lwp == RT_NULL && inst->state.auto_handoff)) {
+        kd_wdt_drop_owner_locked(inst);
+    } else {
+        /* Another process cannot take the watchdog away from a live owner. */
+        kd_wdt_check_owner_locked(inst);
     }
     kd_wdt_runtime_unlock(inst, level);
 
     return RT_EOK;
 }
 
-static rt_err_t kd_wdt_dev_close(rt_device_t dev) { return kd_wdt_release(kd_wdt_from_device(dev)); }
-
 static rt_err_t kd_wdt_dev_control(rt_device_t dev, int cmd, void* args)
 {
     struct kd_wdt_inst* inst = kd_wdt_from_device(dev);
+    int                 auto_handoff;
     rt_uint32_t         timeout_in;
     rt_uint64_t         timeout_out;
     rt_err_t            ret;
@@ -708,25 +829,26 @@ static rt_err_t kd_wdt_dev_control(rt_device_t dev, int cmd, void* args)
     RT_ASSERT(dev != NULL);
 
     switch (cmd) {
+    case KD_DEVICE_CTRL_WDT_SET_AUTO_HANDOFF:
+        if (args == RT_NULL) {
+            return -EINVAL;
+        }
+        if (lwp_get_from_user_ex(&auto_handoff, args, sizeof(auto_handoff)) != 0) {
+            return -EFAULT;
+        }
+        return kd_wdt_set_auto_handoff(inst, auto_handoff);
+    case KD_DEVICE_CTRL_WDT_RELEASE:
+        return kd_wdt_release(inst);
     case KD_DEVICE_CTRL_WDT_START:
-        if (kd_wdt_claim_user(inst) != RT_EOK) {
-            return -RT_EBUSY;
-        }
-        return kd_wdt_enable(inst);
+        return kd_wdt_start(inst);
     case KD_DEVICE_CTRL_WDT_KEEPALIVE:
-        if (kd_wdt_claim_user(inst) != RT_EOK) {
-            return -RT_EBUSY;
-        }
-        return kd_wdt_feed_inst(inst);
+        return kd_wdt_keepalive(inst);
     case KD_DEVICE_CTRL_WDT_SET_TIMEOUT:
         if (args == RT_NULL) {
-            return -RT_EINVAL;
+            return -EINVAL;
         }
         if (lwp_get_from_user_ex(&timeout_in, args, sizeof(timeout_in)) != 0) {
             return -EFAULT;
-        }
-        if (kd_wdt_claim_user(inst) != RT_EOK) {
-            return -RT_EBUSY;
         }
         return kd_wdt_set_timeout(inst, timeout_in);
     case KD_DEVICE_CTRL_WDT_GET_TIMEOUT:
@@ -735,7 +857,7 @@ static rt_err_t kd_wdt_dev_control(rt_device_t dev, int cmd, void* args)
             return ret;
         }
         if (args == RT_NULL) {
-            return -RT_EINVAL;
+            return -EINVAL;
         }
         if (lwp_put_to_user_ex(args, &timeout_out, sizeof(timeout_out)) != 0) {
             return -EFAULT;
@@ -744,13 +866,10 @@ static rt_err_t kd_wdt_dev_control(rt_device_t dev, int cmd, void* args)
 #if KD_WDT_ENABLE_PRETIMEOUT
     case KD_DEVICE_CTRL_WDT_SET_PRETIMEOUT:
         if (args == RT_NULL) {
-            return -RT_EINVAL;
+            return -EINVAL;
         }
         if (lwp_get_from_user_ex(&timeout_in, args, sizeof(timeout_in)) != 0) {
             return -EFAULT;
-        }
-        if (kd_wdt_claim_user(inst) != RT_EOK) {
-            return -RT_EBUSY;
         }
         return kd_wdt_set_pretimeout(inst, timeout_in);
     case KD_DEVICE_CTRL_WDT_GET_TIMELEFT:
@@ -759,7 +878,7 @@ static rt_err_t kd_wdt_dev_control(rt_device_t dev, int cmd, void* args)
             return ret;
         }
         if (args == RT_NULL) {
-            return -RT_EINVAL;
+            return -EINVAL;
         }
         if (lwp_put_to_user_ex(args, &timeout_out, sizeof(timeout_out)) != 0) {
             return -EFAULT;
@@ -767,7 +886,7 @@ static rt_err_t kd_wdt_dev_control(rt_device_t dev, int cmd, void* args)
         return RT_EOK;
 #endif
     default:
-        return -RT_EINVAL;
+        return -EINVAL;
     }
 }
 
@@ -776,7 +895,7 @@ static void kd_wdt_irq_handler(int irq, void* param)
 {
     rt_base_t level;
 
-    pid_t pretimeout_pid = 0;
+    pid_t pretimeout_pid;
 
     struct kd_wdt_inst* inst = param;
 
@@ -789,19 +908,21 @@ static void kd_wdt_irq_handler(int irq, void* param)
     }
 
     pretimeout_pid = inst->state.pretimeout_pid;
-    kd_wdt_runtime_reset_locked(inst);
-    wdt_hw_set_response_mode(RT_FALSE);
+    if (inst->state.auto_handoff) {
+        kd_wdt_switch_to_kernel_locked(inst);
+    } else {
+        /* The kernel must not feed for an opted-out owner: the next expiry
+         * resets the board, unless the owner feeds before. */
+        wdt_hw_set_response_mode(RT_FALSE);
+        inst->state.pretimeout_fired = RT_TRUE;
+    }
     wdt_hw_clear_irq();
+    inst->state.pending_pretimeout_pid = pretimeout_pid;
     kd_wdt_runtime_unlock(inst, level);
 
     rt_kprintf("watchdog pretimeout\n");
 
     if (pretimeout_pid) {
-        level = kd_wdt_runtime_lock(inst);
-
-        inst->state.pending_pretimeout_pid = pretimeout_pid;
-        kd_wdt_runtime_unlock(inst, level);
-
         (void)rt_work_submit(&inst->state.pretimeout_work, 0);
     }
 }

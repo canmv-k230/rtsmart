@@ -136,6 +136,7 @@ struct rt_lwp
     uint32_t fd_cloexec[DFS_FD_CLOEXEC_WORDS];
     uintptr_t alarm_timer;
     int alarm_timer_created;
+    uint64_t start_seq;     /* New for each process and each execve(), unlike the pid */
 };
 
 void lwp_alarm_cleanup(struct rt_lwp *lwp);

@@ -2990,6 +2990,9 @@ int sys_execve(const char *path, char *const argv[], char *const envp[])
 
         _swap_lwp_data(lwp, new_lwp, void *, args);
 
+        /* The pid stays, but this is another program. */
+        lwp->start_seq = lwp_next_start_seq();
+
         rt_memset(&thread->signal_mask, 0, sizeof(thread->signal_mask));
         rt_memset(&thread->signal_mask_bak, 0, sizeof(thread->signal_mask_bak));
         lwp->sa_flags = 0;

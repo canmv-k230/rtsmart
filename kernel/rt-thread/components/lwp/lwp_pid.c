@@ -307,6 +307,14 @@ void lwp_user_object_dup(struct rt_lwp *dst_lwp, struct rt_lwp *src_lwp)
     lwp_user_object_unlock(src_lwp);
 }
 
+/* Caller has the interrupts off. */
+uint64_t lwp_next_start_seq(void)
+{
+    static uint64_t start_seq;
+
+    return ++start_seq;
+}
+
 struct rt_lwp* lwp_new(void)
 {
     pid_t pid;
@@ -342,6 +350,7 @@ struct rt_lwp* lwp_new(void)
         goto out;
     }
     lwp->pid = pid;
+    lwp->start_seq = lwp_next_start_seq();
     lwp_pid_set_lwp(pid, lwp);
 
 #ifdef LWP_ENABLE_ASID
